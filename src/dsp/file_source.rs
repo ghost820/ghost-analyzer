@@ -48,4 +48,19 @@ impl FileSource {
             output = tail;
         }
     }
+
+    pub fn seek_frame(&mut self, frame: usize) {
+        self.position = frame * usize::from(self.channels);
+    }
+
+    pub fn pad(&mut self, multiple: usize) {
+        let frames = self.frame_count().next_multiple_of(multiple);
+
+        self.samples
+            .resize(frames * usize::from(self.channels), 0.0);
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.samples.len() / usize::from(self.channels)
+    }
 }

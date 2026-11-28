@@ -1,6 +1,6 @@
 use super::file_source::FileSource;
 use super::gain::Gain;
-use super::plot_tap::PlotTap;
+use super::plot_tap::{PLOT_SAMPLES, PlotTap};
 
 const BLOCK_FRAMES: usize = 256;
 
@@ -14,11 +14,11 @@ pub struct RuntimeGraph {
     buffers: Vec<f32>,
     plot_taps: Vec<(usize, PlotTap)>,
     block_size: usize,
-    output_node: usize,
+    output_node: Option<usize>,
 }
 
 impl RuntimeGraph {
-    pub fn new(nodes: Vec<RuntimeNode>, output_node: usize, channels: u16) -> Self {
+    pub fn new(nodes: Vec<RuntimeNode>, output_node: Option<usize>, channels: u16) -> Self {
         let block_size = BLOCK_FRAMES * usize::from(channels);
         let buffers = vec![0.0; nodes.len() * block_size];
         let plot_taps = vec![];
@@ -32,37 +32,82 @@ impl RuntimeGraph {
         }
     }
 
+    pub fn process(&mut self, output: &mut [f32]) {
+        let offset = self.output_node.unwrap() * self.block_size;
+
+        for chunk in output.chunks_mut(self.block_size) {
+            let len = chunk.len();
+
+            self.process_block(len);
+
+            chunk.copy_from_slice(&self.buffers[offset..offset + len]);
+        }
+    }
+
+    pub fn process_window(&mut self, frame: usize) {
+        self.seek_frame(frame);
+
+        for _ in 0..PLOT_SAMPLES / BLOCK_FRAMES {
+            self.process_block(self.block_size);
+        }
+    }
+
+    pub fn process_block(&mut self, len: usize) {
+        for (index, node) in self.nodes.iter_mut().enumerate() {
+            let offset = index * self.block_size;
+            let (previous, current) = self.buffers.split_at_mut(offset);
+            let target = &mut current[..len];
+
+            match node {
+                RuntimeNode::FileSource(source) => {
+                    source.process(target);
+                }
+                RuntimeNode::Gain { input, gain } => {
+                    let offset = *input * self.block_size;
+                    gain.process(&previous[offset..offset + len], target);
+                }
+            }
+        }
+
+        for (input, tap) in &mut self.plot_taps {
+            let offset = *input * self.block_size;
+            tap.process(&self.buffers[offset..offset + len]);
+        }
+    }
+
+    pub fn seek_frame(&mut self, frame: usize) {
+        for node in &mut self.nodes {
+            if let RuntimeNode::FileSource(source) = node {
+                source.seek_frame(frame);
+            }
+        }
+    }
+
+    pub fn pad_sources(&mut self, multiple: usize) {
+        for node in &mut self.nodes {
+            if let RuntimeNode::FileSource(source) = node {
+                source.pad(multiple);
+            }
+        }
+    }
+
     pub fn add_plot_tap(&mut self, input: usize, tap: PlotTap) {
         self.plot_taps.push((input, tap));
     }
 
-    pub fn process(&mut self, output: &mut [f32]) {
-        for chunk in output.chunks_mut(self.block_size) {
-            let len = chunk.len();
+    pub fn max_window_start(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter_map(|node| match node {
+                RuntimeNode::FileSource(source) => Some(source.frame_count()),
+                _ => None,
+            })
+            .min()
+            .unwrap()
+            .saturating_sub(PLOT_SAMPLES)
+    }
 
-            for (index, node) in self.nodes.iter_mut().enumerate() {
-                let offset = index * self.block_size;
-                let (previous, current) = self.buffers.split_at_mut(offset);
-                let target = &mut current[..len];
-
-                match node {
-                    RuntimeNode::FileSource(source) => {
-                        source.process(target);
-                    }
-                    RuntimeNode::Gain { input, gain } => {
-                        let offset = *input * self.block_size;
-                        gain.process(&previous[offset..offset + len], target);
-                    }
-                }
-            }
-
-            for (input, tap) in &mut self.plot_taps {
-                let offset = *input * self.block_size;
-                tap.process(&self.buffers[offset..offset + len]);
-            }
-
-            let offset = self.output_node * self.block_size;
-            chunk.copy_from_slice(&self.buffers[offset..offset + len]);
-        }
+    pub fn has_output(&self) -> bool {
+        self.output_node.is_some()
     }
 }

@@ -15,13 +15,23 @@ pub struct CompiledGraph {
 pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
     let sink = graph
         .node_ids()
-        .find_map(|(id, node)| matches!(node, Node::AudioSink).then_some(id))
-        .unwrap();
+        .find_map(|(id, node)| matches!(node, Node::AudioSink).then_some(id));
 
     let mut nodes = Vec::new();
     let mut indices = HashMap::new();
 
-    let output_node = compile_node(graph, input_node(graph, sink), &mut nodes, &mut indices);
+    let output_node =
+        sink.map(|id| compile_node(graph, input_node(graph, id), &mut nodes, &mut indices));
+
+    let mut plot_inputs = Vec::new();
+
+    for (id, node) in graph.node_ids() {
+        if matches!(node, Node::TimePlot(_) | Node::FftPlot(_)) {
+            let input = compile_node(graph, input_node(graph, id), &mut nodes, &mut indices);
+
+            plot_inputs.push((id, input));
+        }
+    }
 
     let RuntimeNode::FileSource(source) = &nodes[0] else {
         unreachable!();
@@ -30,23 +40,14 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
     let sample_rate = source.sample_rate;
     let channels = source.channels;
 
-    let mut plot_taps = Vec::new();
+    let mut runtime = RuntimeGraph::new(nodes, output_node, channels);
     let mut plot_readers = Vec::new();
 
-    for (id, node) in graph.node_ids() {
-        if matches!(node, Node::TimePlot(_) | Node::FftPlot(_)) {
-            let input = compile_node(graph, input_node(graph, id), &mut nodes, &mut indices);
-            let (tap, reader) = PlotTap::new(channels);
+    for (id, input) in plot_inputs {
+        let (tap, reader) = PlotTap::new(channels);
 
-            plot_taps.push((input, tap));
-            plot_readers.push((id, reader));
-        }
-    }
-
-    let mut runtime = RuntimeGraph::new(nodes, output_node, channels);
-
-    for (input, tap) in plot_taps {
         runtime.add_plot_tap(input, tap);
+        plot_readers.push((id, reader));
     }
 
     CompiledGraph {

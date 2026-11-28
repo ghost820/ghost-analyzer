@@ -3,13 +3,15 @@ mod graph_compiler;
 
 use std::time::Duration;
 
-use eframe::egui::{Button, CentralPanel, Color32, DragValue, Frame, Key, Pos2, Ui, Visuals};
+use eframe::egui::{
+    Button, CentralPanel, Color32, DragValue, Frame, Key, Pos2, Slider, Ui, Visuals,
+};
 use eframe::{App, NativeOptions};
 use egui_plot::{Line, Plot, PlotPoints};
 use egui_snarl::ui::{PinInfo, SnarlPin, SnarlStyle, SnarlViewer, SnarlWidget};
 use egui_snarl::{InPin, NodeId, OutPin, Snarl};
 
-use dsp::{PLOT_SAMPLES, PlotReader};
+use dsp::{PLOT_SAMPLES, PlotReader, RuntimeGraph};
 use graph_compiler::CompiledGraph;
 
 enum Node {
@@ -209,9 +211,14 @@ impl SnarlViewer<Node> for GraphViewer {
     }
 }
 
+enum Execution {
+    Audio { _sink: dsp::AudioSink },
+    Analytical { runtime: RuntimeGraph, frame: usize },
+}
+
 struct GhostAnalyzer {
     graph: Snarl<Node>,
-    audio_sink: Option<dsp::AudioSink>,
+    execution: Option<Execution>,
 }
 
 impl GhostAnalyzer {
@@ -243,15 +250,22 @@ impl GhostAnalyzer {
             }
         }
 
-        self.audio_sink = Some(dsp::AudioSink::start(
-            sample_rate,
-            channels,
-            move |output| runtime.process(output),
-        ));
+        self.execution = Some(if runtime.has_output() {
+            Execution::Audio {
+                _sink: dsp::AudioSink::start(sample_rate, channels, move |output| {
+                    runtime.process(output)
+                }),
+            }
+        } else {
+            runtime.pad_sources(PLOT_SAMPLES);
+            runtime.process_window(0);
+
+            Execution::Analytical { runtime, frame: 0 }
+        });
     }
 
     fn stop(&mut self) {
-        self.audio_sink = None;
+        self.execution = None;
 
         for node in self.graph.nodes_mut() {
             match node {
@@ -269,7 +283,7 @@ impl App for GhostAnalyzer {
             .frame(Frame::central_panel(ui.style()).fill(Color32::from_rgb(9, 12, 18)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let running = self.audio_sink.is_some();
+                    let running = self.execution.is_some();
 
                     if ui.add_enabled(!running, Button::new("Start")).clicked() {
                         self.start();
@@ -277,6 +291,26 @@ impl App for GhostAnalyzer {
 
                     if ui.add_enabled(running, Button::new("Stop")).clicked() {
                         self.stop();
+                    }
+
+                    if let Some(Execution::Analytical { runtime, frame }) = &mut self.execution {
+                        let max = runtime.max_window_start();
+
+                        ui.scope(|ui| {
+                            ui.spacing_mut().slider_width = 400.0;
+
+                            if ui
+                                .add(
+                                    Slider::new(frame, 0..=max)
+                                        .step_by(1.0)
+                                        .drag_value_speed(1.0)
+                                        .text("Frame"),
+                                )
+                                .changed()
+                            {
+                                runtime.process_window(*frame);
+                            }
+                        });
                     }
                 });
 
@@ -308,7 +342,7 @@ fn main() -> eframe::Result {
             cc.egui_ctx.set_visuals(Visuals::dark());
             Ok(Box::new(GhostAnalyzer {
                 graph: Snarl::new(),
-                audio_sink: None,
+                execution: None,
             }))
         }),
     )
