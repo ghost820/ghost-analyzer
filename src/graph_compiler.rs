@@ -33,12 +33,11 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
         }
     }
 
-    let RuntimeNode::FileSource(source) = &nodes[0] else {
-        unreachable!();
+    let (sample_rate, channels) = match &nodes[0] {
+        RuntimeNode::Generator(generator) => (generator.sample_rate, generator.channels),
+        RuntimeNode::FileSource(source) => (source.sample_rate, source.channels),
+        _ => unreachable!(),
     };
-
-    let sample_rate = source.sample_rate;
-    let channels = source.channels;
 
     let mut runtime = RuntimeGraph::new(nodes, output_node, channels);
     let mut plot_readers = Vec::new();
@@ -69,6 +68,10 @@ fn compile_node(
     }
 
     let runtime_node = match &graph[node] {
+        Node::Generator(params) => {
+            // TODO: Should these values be hardcoded here?
+            RuntimeNode::Generator(dsp::Generator::new(48000, 1, params.clone()))
+        }
         Node::FileSource { path } => RuntimeNode::FileSource(dsp::FileSource::new(path)),
         Node::Gain(dsp) => {
             let input = compile_node(graph, input_node(graph, node), nodes, indices);

@@ -49,15 +49,21 @@ impl FileSource {
         }
     }
 
-    pub fn seek_frame(&mut self, frame: usize) {
-        self.position = frame * usize::from(self.channels);
+    pub fn process_analytical(&mut self, output: &mut [f32]) {
+        let start = self.position.min(self.samples.len());
+        let remaining = &self.samples[start..];
+        let count = output.len().min(remaining.len());
+
+        let (signal, padding) = output.split_at_mut(count);
+
+        signal.copy_from_slice(&remaining[..count]);
+        padding.fill(0.0);
+
+        self.position += output.len();
     }
 
-    pub fn pad(&mut self, multiple: usize) {
-        let frames = self.frame_count().next_multiple_of(multiple);
-
-        self.samples
-            .resize(frames * usize::from(self.channels), 0.0);
+    pub fn seek_frame(&mut self, frame: usize) {
+        self.position = frame * usize::from(self.channels);
     }
 
     pub fn frame_count(&self) -> usize {

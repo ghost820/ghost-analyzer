@@ -1,6 +1,7 @@
 mod dsp;
 mod graph_compiler;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
@@ -11,10 +12,11 @@ use egui_plot::{Line, Plot, PlotPoints};
 use egui_snarl::ui::{PinInfo, SnarlPin, SnarlStyle, SnarlViewer, SnarlWidget};
 use egui_snarl::{InPin, NodeId, OutPin, Snarl};
 
-use dsp::{PLOT_SAMPLES, PlotReader, RuntimeGraph};
+use dsp::{GeneratorParams, PLOT_SAMPLES, PlotReader, RuntimeGraph};
 use graph_compiler::CompiledGraph;
 
 enum Node {
+    Generator(Arc<GeneratorParams>),
     FileSource { path: String },
     Gain(dsp::Gain),
     AudioSink,
@@ -32,11 +34,15 @@ struct FftPlotData {
     spectrum: dsp::Spectrum,
 }
 
-struct GraphViewer;
+struct GraphViewer {
+    analytical: bool,
+    params_changed: bool,
+}
 
 impl SnarlViewer<Node> for GraphViewer {
     fn title(&mut self, node: &Node) -> String {
         match node {
+            Node::Generator(_) => "Generator".into(),
             Node::FileSource { .. } => "File Source".into(),
             Node::Gain(_) => "Gain".into(),
             Node::AudioSink => "Audio Sink".into(),
@@ -47,14 +53,14 @@ impl SnarlViewer<Node> for GraphViewer {
 
     fn inputs(&mut self, node: &Node) -> usize {
         match node {
-            Node::FileSource { .. } => 0,
+            Node::Generator(_) | Node::FileSource { .. } => 0,
             Node::Gain(_) | Node::AudioSink | Node::TimePlot(_) | Node::FftPlot(_) => 1,
         }
     }
 
     fn outputs(&mut self, node: &Node) -> usize {
         match node {
-            Node::FileSource { .. } | Node::Gain(_) => 1,
+            Node::Generator(_) | Node::FileSource { .. } | Node::Gain(_) => 1,
             Node::AudioSink | Node::TimePlot(_) | Node::FftPlot(_) => 0,
         }
     }
@@ -92,6 +98,67 @@ impl SnarlViewer<Node> for GraphViewer {
         snarl: &mut Snarl<Node>,
     ) {
         match &mut snarl[node] {
+            Node::Generator(params) => {
+                ui.vertical(|ui| {
+                    let mut amplitude = params.amplitude();
+                    let mut frequency = params.frequency();
+                    let mut phase = params.phase();
+
+                    if ui
+                        .add(
+                            DragValue::new(&mut amplitude)
+                                .speed(0.01)
+                                .prefix("Amplitude: "),
+                        )
+                        .changed()
+                    {
+                        params.set_amplitude(amplitude);
+                        self.params_changed = true;
+                    }
+
+                    if ui
+                        .add(
+                            DragValue::new(&mut frequency)
+                                .speed(1.0)
+                                .prefix("Frequency: ")
+                                .suffix(" Hz"),
+                        )
+                        .changed()
+                    {
+                        params.set_frequency(frequency);
+                        self.params_changed = true;
+                    }
+
+                    if ui
+                        .add(
+                            DragValue::new(&mut phase)
+                                .speed(0.01)
+                                .prefix("Phase: ")
+                                .suffix(" rad"),
+                        )
+                        .changed()
+                    {
+                        params.set_phase(phase);
+                        self.params_changed = true;
+                    }
+
+                    if self.analytical {
+                        let mut samples = params.number_of_samples();
+
+                        if ui
+                            .add(
+                                DragValue::new(&mut samples)
+                                    .speed(1.0)
+                                    .prefix("Number of samples: "),
+                            )
+                            .changed()
+                        {
+                            params.set_number_of_samples(samples);
+                            self.params_changed = true;
+                        }
+                    }
+                });
+            }
             Node::FileSource { path } => {
                 ui.label("Path:");
                 ui.text_edit_singleline(path);
@@ -174,6 +241,19 @@ impl SnarlViewer<Node> for GraphViewer {
     }
 
     fn show_graph_menu(&mut self, pos: Pos2, ui: &mut Ui, snarl: &mut Snarl<Node>) {
+        if ui.button("Generator").clicked() {
+            snarl.insert_node(
+                pos,
+                Node::Generator(Arc::new(GeneratorParams::new(
+                    1.0,
+                    1000.0,
+                    0.0,
+                    PLOT_SAMPLES,
+                ))),
+            );
+            ui.close();
+        }
+
         if ui.button("File Source").clicked() {
             snarl.insert_node(
                 pos,
@@ -257,7 +337,6 @@ impl GhostAnalyzer {
                 }),
             }
         } else {
-            runtime.pad_sources(PLOT_SAMPLES);
             runtime.process_window(0);
 
             Execution::Analytical { runtime, frame: 0 }
@@ -321,7 +400,31 @@ impl App for GhostAnalyzer {
 
                 let widget = SnarlWidget::new().id_salt("graph").style(style);
 
-                widget.show(&mut self.graph, &mut GraphViewer, ui);
+                let analytical = match &self.execution {
+                    Some(Execution::Analytical { .. }) => true,
+                    Some(Execution::Audio { .. }) => false,
+                    None => !self
+                        .graph
+                        .node_ids()
+                        .any(|(_, node)| matches!(node, Node::AudioSink)),
+                };
+
+                let mut viewer = GraphViewer {
+                    analytical,
+                    params_changed: false,
+                };
+
+                widget.show(&mut self.graph, &mut viewer, ui);
+
+                if viewer.params_changed
+                    && let Some(Execution::Analytical { runtime, frame }) = &mut self.execution
+                {
+                    *frame = (*frame).min(runtime.max_window_start());
+
+                    runtime.process_window(*frame);
+
+                    ui.ctx().request_repaint();
+                }
 
                 if !ui.ctx().egui_wants_keyboard_input()
                     && ui.input(|input| input.key_pressed(Key::Delete))

@@ -1,10 +1,12 @@
 use super::file_source::FileSource;
 use super::gain::Gain;
+use super::generator::Generator;
 use super::plot_tap::{PLOT_SAMPLES, PlotTap};
 
 const BLOCK_FRAMES: usize = 256;
 
 pub enum RuntimeNode {
+    Generator(Generator),
     FileSource(FileSource),
     Gain { input: usize, gain: Gain },
 }
@@ -59,8 +61,19 @@ impl RuntimeGraph {
             let target = &mut current[..len];
 
             match node {
+                RuntimeNode::Generator(generator) => {
+                    if self.output_node.is_some() {
+                        generator.process(target);
+                    } else {
+                        generator.process_analytical(target);
+                    }
+                }
                 RuntimeNode::FileSource(source) => {
-                    source.process(target);
+                    if self.output_node.is_some() {
+                        source.process(target);
+                    } else {
+                        source.process_analytical(target);
+                    }
                 }
                 RuntimeNode::Gain { input, gain } => {
                     let offset = *input * self.block_size;
@@ -77,16 +90,10 @@ impl RuntimeGraph {
 
     pub fn seek_frame(&mut self, frame: usize) {
         for node in &mut self.nodes {
-            if let RuntimeNode::FileSource(source) = node {
-                source.seek_frame(frame);
-            }
-        }
-    }
-
-    pub fn pad_sources(&mut self, multiple: usize) {
-        for node in &mut self.nodes {
-            if let RuntimeNode::FileSource(source) = node {
-                source.pad(multiple);
+            match node {
+                RuntimeNode::Generator(generator) => generator.seek_frame(frame),
+                RuntimeNode::FileSource(source) => source.seek_frame(frame),
+                _ => {}
             }
         }
     }
@@ -99,11 +106,13 @@ impl RuntimeGraph {
         self.nodes
             .iter()
             .filter_map(|node| match node {
+                RuntimeNode::Generator(generator) => Some(generator.frame_count()),
                 RuntimeNode::FileSource(source) => Some(source.frame_count()),
                 _ => None,
             })
             .min()
             .unwrap()
+            .next_multiple_of(PLOT_SAMPLES)
             .saturating_sub(PLOT_SAMPLES)
     }
 
