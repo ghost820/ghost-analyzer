@@ -5,6 +5,7 @@ mod generator;
 mod graph;
 mod plot_tap;
 mod spectrum;
+mod sum;
 
 pub use audio_sink::AudioSink;
 pub use file_source::FileSource;

@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use egui_snarl::{InPinId, NodeId, Snarl};
+use hound::WavReader;
 
 use crate::Node;
 use crate::dsp::{self, PlotReader, PlotTap, RuntimeGraph, RuntimeNode};
@@ -17,35 +18,56 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
         .node_ids()
         .find_map(|(id, node)| matches!(node, Node::AudioSink).then_some(id));
 
-    let mut nodes = Vec::new();
-    let mut indices = HashMap::new();
+    let mut visited = HashSet::new();
+    let mut order = Vec::new();
 
-    let output_node =
-        sink.map(|id| compile_node(graph, input_node(graph, id), &mut nodes, &mut indices));
+    let output = sink.map(|id| input_node(graph, id, 0));
+
+    if let Some(node) = output {
+        visit_node(graph, node, &mut visited, &mut order);
+    }
 
     let mut plot_inputs = Vec::new();
 
     for (id, node) in graph.node_ids() {
         if matches!(node, Node::TimePlot(_) | Node::FftPlot(_)) {
-            let input = compile_node(graph, input_node(graph, id), &mut nodes, &mut indices);
+            let input = input_node(graph, id, 0);
 
+            visit_node(graph, input, &mut visited, &mut order);
             plot_inputs.push((id, input));
         }
     }
 
-    let (sample_rate, channels) = match &nodes[0] {
-        RuntimeNode::Generator(generator) => (generator.sample_rate, generator.channels),
-        RuntimeNode::FileSource(source) => (source.sample_rate, source.channels),
-        _ => unreachable!(),
-    };
+    let (sample_rate, channels) = order
+        .iter()
+        .find_map(|&node| match &graph[node] {
+            Node::FileSource { path } => {
+                let spec = WavReader::open(path).unwrap().spec();
+                Some((spec.sample_rate, spec.channels))
+            }
+            _ => None,
+        })
+        .unwrap_or((48000, 1));
 
-    let mut runtime = RuntimeGraph::new(nodes, output_node, channels);
+    let mut nodes = Vec::with_capacity(order.len());
+    let mut indices = HashMap::new();
+
+    for node in order {
+        let runtime_node = compile_node(graph, node, &indices, sample_rate, channels);
+
+        indices.insert(node, nodes.len());
+        nodes.push(runtime_node);
+    }
+
+    let output_idx = output.map(|id| indices[&id]);
+
+    let mut runtime = RuntimeGraph::new(nodes, output_idx, channels);
     let mut plot_readers = Vec::new();
 
     for (id, input) in plot_inputs {
         let (tap, reader) = PlotTap::new(channels);
 
-        runtime.add_plot_tap(input, tap);
+        runtime.add_plot_tap(indices[&input], tap);
         plot_readers.push((id, reader));
     }
 
@@ -60,38 +82,46 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
 fn compile_node(
     graph: &Snarl<Node>,
     node: NodeId,
-    nodes: &mut Vec<RuntimeNode>,
-    indices: &mut HashMap<NodeId, usize>,
-) -> usize {
-    if let Some(&index) = indices.get(&node) {
-        return index;
-    }
-
-    let runtime_node = match &graph[node] {
+    indices: &HashMap<NodeId, usize>,
+    sample_rate: u32,
+    channels: u16,
+) -> RuntimeNode {
+    match &graph[node] {
         Node::Generator(params) => {
-            // TODO: Should these values be hardcoded here?
-            RuntimeNode::Generator(dsp::Generator::new(48000, 1, params.clone()))
+            RuntimeNode::Generator(dsp::Generator::new(sample_rate, channels, params.clone()))
         }
         Node::FileSource { path } => RuntimeNode::FileSource(dsp::FileSource::new(path)),
-        Node::Gain(dsp) => {
-            let input = compile_node(graph, input_node(graph, node), nodes, indices);
-
-            RuntimeNode::Gain {
-                input,
-                gain: dsp.clone(),
-            }
-        }
+        Node::Sum => RuntimeNode::Sum {
+            a: indices[&input_node(graph, node, 0)],
+            b: indices[&input_node(graph, node, 1)],
+        },
+        Node::Gain(dsp) => RuntimeNode::Gain {
+            input: indices[&input_node(graph, node, 0)],
+            gain: dsp.clone(),
+        },
         Node::AudioSink | Node::TimePlot(_) | Node::FftPlot(_) => unreachable!(),
-    };
-
-    let index = nodes.len();
-
-    nodes.push(runtime_node);
-    indices.insert(node, index);
-
-    index
+    }
 }
 
-fn input_node(graph: &Snarl<Node>, node: NodeId) -> NodeId {
-    graph.in_pin(InPinId { node, input: 0 }).remotes[0].node
+fn visit_node(
+    graph: &Snarl<Node>,
+    node: NodeId,
+    visited: &mut HashSet<NodeId>,
+    order: &mut Vec<NodeId>,
+) {
+    if !visited.insert(node) {
+        return;
+    }
+
+    for (from, to) in graph.wires() {
+        if to.node == node {
+            visit_node(graph, from.node, visited, order);
+        }
+    }
+
+    order.push(node);
+}
+
+fn input_node(graph: &Snarl<Node>, node: NodeId, input: usize) -> NodeId {
+    graph.in_pin(InPinId { node, input }).remotes[0].node
 }

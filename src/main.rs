@@ -18,6 +18,7 @@ use graph_compiler::CompiledGraph;
 enum Node {
     Generator(Arc<GeneratorParams>),
     FileSource { path: String },
+    Sum,
     Gain(dsp::Gain),
     AudioSink,
     TimePlot(Option<PlotData>),
@@ -44,6 +45,7 @@ impl SnarlViewer<Node> for GraphViewer {
         match node {
             Node::Generator(_) => "Generator".into(),
             Node::FileSource { .. } => "File Source".into(),
+            Node::Sum => "Sum".into(),
             Node::Gain(_) => "Gain".into(),
             Node::AudioSink => "Audio Sink".into(),
             Node::TimePlot(_) => "Time Plot".into(),
@@ -54,6 +56,7 @@ impl SnarlViewer<Node> for GraphViewer {
     fn inputs(&mut self, node: &Node) -> usize {
         match node {
             Node::Generator(_) | Node::FileSource { .. } => 0,
+            Node::Sum => 2,
             Node::Gain(_) | Node::AudioSink | Node::TimePlot(_) | Node::FftPlot(_) => 1,
         }
     }
@@ -61,6 +64,7 @@ impl SnarlViewer<Node> for GraphViewer {
     fn outputs(&mut self, node: &Node) -> usize {
         match node {
             Node::Generator(_) | Node::FileSource { .. } | Node::Gain(_) => 1,
+            Node::Sum => 1,
             Node::AudioSink | Node::TimePlot(_) | Node::FftPlot(_) => 0,
         }
     }
@@ -86,7 +90,7 @@ impl SnarlViewer<Node> for GraphViewer {
     }
 
     fn has_body(&mut self, node: &Node) -> bool {
-        !matches!(node, Node::AudioSink)
+        !matches!(node, Node::Sum | Node::AudioSink)
     }
 
     fn show_body(
@@ -163,6 +167,7 @@ impl SnarlViewer<Node> for GraphViewer {
                 ui.label("Path:");
                 ui.text_edit_singleline(path);
             }
+            Node::Sum => {}
             Node::Gain(dsp) => {
                 let mut value = dsp.gain();
 
@@ -171,6 +176,7 @@ impl SnarlViewer<Node> for GraphViewer {
                     .changed()
                 {
                     dsp.set_gain(value);
+                    self.params_changed = true;
                 }
             }
             Node::AudioSink => {}
@@ -261,6 +267,11 @@ impl SnarlViewer<Node> for GraphViewer {
                     path: String::new(),
                 },
             );
+            ui.close();
+        }
+
+        if ui.button("Sum").clicked() {
+            snarl.insert_node(pos, Node::Sum);
             ui.close();
         }
 
