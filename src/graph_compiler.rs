@@ -56,7 +56,7 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
     let (sample_rate, channels) = order
         .iter()
         .find_map(|&node| match &graph[node] {
-            Node::FileSource { path } => {
+            Node::FileSource { path, .. } => {
                 let spec = WavReader::open(path).unwrap().spec();
                 Some((spec.sample_rate, spec.channels))
             }
@@ -115,10 +115,18 @@ fn compile_node(
     channels: u16,
 ) -> RuntimeNode {
     match &graph[node] {
-        Node::Generator(params) => {
-            RuntimeNode::Generator(dsp::Generator::new(sample_rate, channels, params.clone()))
+        Node::Generator {
+            params,
+            loop_enabled,
+        } => RuntimeNode::Generator(dsp::Generator::new(
+            sample_rate,
+            channels,
+            params.clone(),
+            *loop_enabled,
+        )),
+        Node::FileSource { path, loop_enabled } => {
+            RuntimeNode::FileSource(dsp::FileSource::new(path, *loop_enabled))
         }
-        Node::FileSource { path } => RuntimeNode::FileSource(dsp::FileSource::new(path)),
         Node::Sum => RuntimeNode::Sum {
             a: indices[&input_node(graph, node, 0)],
             b: indices[&input_node(graph, node, 1)],

@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
-    Button, CentralPanel, Color32, DragValue, Frame, Key, Pos2, Slider, TextEdit, Ui, Visuals, vec2,
+    Button, CentralPanel, Checkbox, Color32, DragValue, Frame, Key, Pos2, Slider, TextEdit, Ui,
+    Visuals, vec2,
 };
 use eframe::{App, NativeOptions};
 use egui_plot::{Line, Plot, PlotPoints};
@@ -16,11 +17,19 @@ use dsp::{FileSinkThread, GeneratorParams, PLOT_SAMPLES, PlotReader, RuntimeGrap
 use graph_compiler::CompiledGraph;
 
 enum Node {
-    Generator(Arc<GeneratorParams>),
-    FileSource { path: String },
+    Generator {
+        params: Arc<GeneratorParams>,
+        loop_enabled: bool,
+    },
+    FileSource {
+        path: String,
+        loop_enabled: bool,
+    },
     Sum,
     Gain(dsp::Gain),
-    FileSink { path: String },
+    FileSink {
+        path: String,
+    },
     AudioSink,
     TimePlot(Option<PlotData>),
     FftPlot(Option<FftPlotData>),
@@ -38,13 +47,14 @@ struct FftPlotData {
 
 struct GraphViewer {
     analytical: bool,
+    running: bool,
     params_changed: bool,
 }
 
 impl SnarlViewer<Node> for GraphViewer {
     fn title(&mut self, node: &Node) -> String {
         match node {
-            Node::Generator(_) => "Generator".into(),
+            Node::Generator { .. } => "Generator".into(),
             Node::FileSource { .. } => "File Source".into(),
             Node::Sum => "Sum".into(),
             Node::Gain(_) => "Gain".into(),
@@ -57,7 +67,7 @@ impl SnarlViewer<Node> for GraphViewer {
 
     fn inputs(&mut self, node: &Node) -> usize {
         match node {
-            Node::Generator(_) | Node::FileSource { .. } => 0,
+            Node::Generator { .. } | Node::FileSource { .. } => 0,
             Node::Sum => 2,
             Node::Gain(_)
             | Node::FileSink { .. }
@@ -69,7 +79,7 @@ impl SnarlViewer<Node> for GraphViewer {
 
     fn outputs(&mut self, node: &Node) -> usize {
         match node {
-            Node::Generator(_) | Node::FileSource { .. } | Node::Gain(_) => 1,
+            Node::Generator { .. } | Node::FileSource { .. } | Node::Gain(_) => 1,
             Node::Sum => 1,
             Node::FileSink { .. } | Node::AudioSink | Node::TimePlot(_) | Node::FftPlot(_) => 0,
         }
@@ -108,7 +118,10 @@ impl SnarlViewer<Node> for GraphViewer {
         snarl: &mut Snarl<Node>,
     ) {
         match &mut snarl[node] {
-            Node::Generator(params) => {
+            Node::Generator {
+                params,
+                loop_enabled,
+            } => {
                 ui.vertical(|ui| {
                     let mut amplitude = params.amplitude();
                     let mut frequency = params.frequency();
@@ -152,26 +165,35 @@ impl SnarlViewer<Node> for GraphViewer {
                         self.params_changed = true;
                     }
 
-                    if self.analytical {
-                        let mut samples = params.number_of_samples();
+                    if !self.analytical {
+                        ui.add_enabled(!self.running, Checkbox::new(loop_enabled, "Loop"));
+                    }
 
-                        if ui
-                            .add(
-                                DragValue::new(&mut samples)
-                                    .speed(1.0)
-                                    .prefix("Number of samples: "),
-                            )
-                            .changed()
-                        {
-                            params.set_number_of_samples(samples);
-                            self.params_changed = true;
-                        }
+                    let mut samples = params.number_of_samples();
+
+                    let enabled = self.analytical || (!self.running && !*loop_enabled);
+
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            DragValue::new(&mut samples)
+                                .speed(1.0)
+                                .prefix("Number of samples: "),
+                        )
+                        .changed()
+                    {
+                        params.set_number_of_samples(samples);
+                        self.params_changed = true;
                     }
                 });
             }
-            Node::FileSource { path } | Node::FileSink { path } => {
+            Node::FileSource { path, loop_enabled } => {
                 ui.label("Path:");
                 ui.add(TextEdit::singleline(path).min_size(vec2(300.0, 0.0)));
+
+                if !self.analytical {
+                    ui.add_enabled(!self.running, Checkbox::new(loop_enabled, "Loop"));
+                }
             }
             Node::Sum => {}
             Node::Gain(dsp) => {
@@ -184,6 +206,10 @@ impl SnarlViewer<Node> for GraphViewer {
                     dsp.set_gain(value);
                     self.params_changed = true;
                 }
+            }
+            Node::FileSink { path } => {
+                ui.label("Path:");
+                ui.add(TextEdit::singleline(path).min_size(vec2(300.0, 0.0)));
             }
             Node::AudioSink => {}
             Node::TimePlot(data) => {
@@ -256,12 +282,10 @@ impl SnarlViewer<Node> for GraphViewer {
         if ui.button("Generator").clicked() {
             snarl.insert_node(
                 pos,
-                Node::Generator(Arc::new(GeneratorParams::new(
-                    1.0,
-                    1000.0,
-                    0.0,
-                    PLOT_SAMPLES,
-                ))),
+                Node::Generator {
+                    params: Arc::new(GeneratorParams::new(1.0, 1000.0, 0.0, PLOT_SAMPLES)),
+                    loop_enabled: true,
+                },
             );
             ui.close();
         }
@@ -271,6 +295,7 @@ impl SnarlViewer<Node> for GraphViewer {
                 pos,
                 Node::FileSource {
                     path: String::new(),
+                    loop_enabled: true,
                 },
             );
             ui.close();
@@ -320,7 +345,7 @@ impl SnarlViewer<Node> for GraphViewer {
 
 enum Execution {
     Audio {
-        _sink: dsp::AudioSink,
+        sink: dsp::AudioSink,
         _file_thread: FileSinkThread,
     },
     Analytical {
@@ -368,8 +393,9 @@ impl GhostAnalyzer {
             let file_thread = FileSinkThread::start(file_writers);
 
             Execution::Audio {
-                _sink: dsp::AudioSink::start(sample_rate, channels, move |output| {
-                    runtime.process(output)
+                sink: dsp::AudioSink::start(sample_rate, channels, move |output| {
+                    runtime.process(output);
+                    runtime.is_finished()
                 }),
                 _file_thread: file_thread,
             }
@@ -395,6 +421,14 @@ impl GhostAnalyzer {
 
 impl App for GhostAnalyzer {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if let Some(Execution::Audio { sink, .. }) = &self.execution {
+            if sink.is_finished() {
+                self.stop();
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
+            }
+        }
+
         CentralPanel::default()
             .frame(Frame::central_panel(ui.style()).fill(Color32::from_rgb(9, 12, 18)))
             .show(ui, |ui| {
@@ -448,6 +482,7 @@ impl App for GhostAnalyzer {
 
                 let mut viewer = GraphViewer {
                     analytical,
+                    running: self.execution.is_some(),
                     params_changed: false,
                 };
 

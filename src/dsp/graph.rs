@@ -15,12 +15,14 @@ pub enum RuntimeNode {
 }
 
 pub struct RuntimeGraph {
+    channels: usize,
     nodes: Vec<RuntimeNode>,
     buffers: Vec<f32>,
     file_taps: Vec<(usize, FileTap)>,
     plot_taps: Vec<(usize, PlotTap)>,
     block_size: usize,
     output_node: Option<usize>,
+    remaining_frames: Option<usize>,
 }
 
 impl RuntimeGraph {
@@ -30,13 +32,29 @@ impl RuntimeGraph {
         let file_taps = vec![];
         let plot_taps = vec![];
 
+        let remaining_frames = if output_node.is_some() {
+            nodes.iter().try_fold(0, |max_frames, node| {
+                let count = match node {
+                    RuntimeNode::Generator(generator) => generator.realtime_frame_count(),
+                    RuntimeNode::FileSource(source) => source.realtime_frame_count(),
+                    _ => return Some(max_frames),
+                }?;
+
+                Some(max_frames.max(count))
+            })
+        } else {
+            None
+        };
+
         Self {
+            channels: usize::from(channels),
             nodes,
             buffers,
             file_taps,
             plot_taps,
             block_size,
             output_node,
+            remaining_frames,
         }
     }
 
@@ -44,11 +62,26 @@ impl RuntimeGraph {
         let offset = self.output_node.unwrap() * self.block_size;
 
         for chunk in output.chunks_mut(self.block_size) {
-            let len = chunk.len();
+            let frames = chunk.len() / self.channels;
 
-            self.process_block(len);
+            let count = match &mut self.remaining_frames {
+                Some(remaining) => {
+                    let count = frames.min(*remaining);
+                    *remaining -= count;
+                    count
+                }
+                None => frames,
+            };
 
-            chunk.copy_from_slice(&self.buffers[offset..offset + len]);
+            let len = count * self.channels;
+            let (signal, padding) = chunk.split_at_mut(len);
+
+            if len != 0 {
+                self.process_block(len);
+                signal.copy_from_slice(&self.buffers[offset..offset + len]);
+            }
+
+            padding.fill(0.0);
         }
     }
 
@@ -78,7 +111,7 @@ impl RuntimeGraph {
                     if self.output_node.is_some() {
                         source.process(target);
                     } else {
-                        source.process_analytical(target);
+                        source.process_finite(target);
                     }
                 }
                 RuntimeNode::Sum { a, b } => {
@@ -135,6 +168,10 @@ impl RuntimeGraph {
             .unwrap()
             .next_multiple_of(PLOT_SAMPLES)
             .saturating_sub(PLOT_SAMPLES)
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.remaining_frames == Some(0)
     }
 
     pub fn has_output(&self) -> bool {

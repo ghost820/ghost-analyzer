@@ -5,10 +5,11 @@ pub struct FileSource {
     pub channels: u16,
     samples: Vec<f32>,
     position: usize,
+    loop_enabled: bool,
 }
 
 impl FileSource {
-    pub fn new(path: &str) -> Self {
+    pub fn new(path: &str, loop_enabled: bool) -> Self {
         let mut reader = WavReader::open(path).unwrap();
         let spec = reader.spec();
 
@@ -29,10 +30,16 @@ impl FileSource {
             channels: spec.channels,
             samples,
             position: 0,
+            loop_enabled,
         }
     }
 
     pub fn process(&mut self, mut output: &mut [f32]) {
+        if !self.loop_enabled {
+            self.process_finite(output);
+            return;
+        }
+
         while !output.is_empty() {
             let count = output.len().min(self.samples.len() - self.position);
             let (head, tail) = output.split_at_mut(count);
@@ -49,7 +56,7 @@ impl FileSource {
         }
     }
 
-    pub fn process_analytical(&mut self, output: &mut [f32]) {
+    pub fn process_finite(&mut self, output: &mut [f32]) {
         let start = self.position.min(self.samples.len());
         let remaining = &self.samples[start..];
         let count = output.len().min(remaining.len());
@@ -68,5 +75,9 @@ impl FileSource {
 
     pub fn frame_count(&self) -> usize {
         self.samples.len() / usize::from(self.channels)
+    }
+
+    pub fn realtime_frame_count(&self) -> Option<usize> {
+        (!self.loop_enabled).then(|| self.frame_count())
     }
 }

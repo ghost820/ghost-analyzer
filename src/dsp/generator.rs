@@ -58,16 +58,25 @@ pub struct Generator {
     params: Arc<GeneratorParams>,
     phase: f32,
     position: usize,
+    realtime_frame_count: Option<usize>,
 }
 
 impl Generator {
-    pub fn new(sample_rate: u32, channels: u16, params: Arc<GeneratorParams>) -> Self {
+    pub fn new(
+        sample_rate: u32,
+        channels: u16,
+        params: Arc<GeneratorParams>,
+        loop_enabled: bool,
+    ) -> Self {
+        let realtime_frame_count = (!loop_enabled).then(|| params.number_of_samples());
+
         Self {
             sample_rate,
             channels,
             params,
             phase: 0.0,
             position: 0,
+            realtime_frame_count,
         }
     }
 
@@ -78,13 +87,29 @@ impl Generator {
 
         let step = TAU * frequency / self.sample_rate as f32;
 
-        for frame in output.chunks_exact_mut(usize::from(self.channels)) {
+        let channels = usize::from(self.channels);
+        let frames = output.len() / channels;
+
+        let count = match self.realtime_frame_count {
+            Some(limit) => {
+                let count = frames.min(limit.saturating_sub(self.position));
+                self.position += count;
+                count
+            }
+            None => frames,
+        };
+
+        let (signal, padding) = output.split_at_mut(count * channels);
+
+        for frame in signal.chunks_exact_mut(channels) {
             let sample = amplitude * (self.phase + phase).sin();
 
             frame.fill(sample);
 
             self.phase = (self.phase + step).rem_euclid(TAU);
         }
+
+        padding.fill(0.0);
     }
 
     pub fn process_analytical(&mut self, output: &mut [f32]) {
@@ -118,5 +143,9 @@ impl Generator {
 
     pub fn frame_count(&self) -> usize {
         self.params.number_of_samples()
+    }
+
+    pub fn realtime_frame_count(&self) -> Option<usize> {
+        self.realtime_frame_count
     }
 }
