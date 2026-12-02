@@ -4,12 +4,14 @@ use egui_snarl::{InPinId, NodeId, Snarl};
 use hound::WavReader;
 
 use crate::Node;
-use crate::dsp::{self, PlotReader, PlotTap, RuntimeGraph, RuntimeNode};
+use crate::dsp::FileSink;
+use crate::dsp::{self, FileTap, PlotReader, PlotTap, RuntimeGraph, RuntimeNode};
 
 pub struct CompiledGraph {
     pub runtime: RuntimeGraph,
     pub sample_rate: u32,
     pub channels: u16,
+    pub file_writers: Vec<FileSink>,
     pub plot_readers: Vec<(NodeId, PlotReader)>,
 }
 
@@ -25,6 +27,19 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
 
     if let Some(node) = output {
         visit_node(graph, node, &mut visited, &mut order);
+    }
+
+    let mut file_inputs = Vec::new();
+
+    if output.is_some() {
+        for (id, node) in graph.node_ids() {
+            if let Node::FileSink { path } = node {
+                let input = input_node(graph, id, 0);
+
+                visit_node(graph, input, &mut visited, &mut order);
+                file_inputs.push((input, path));
+            }
+        }
     }
 
     let mut plot_inputs = Vec::new();
@@ -62,6 +77,18 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
     let output_idx = output.map(|id| indices[&id]);
 
     let mut runtime = RuntimeGraph::new(nodes, output_idx, channels);
+
+    let mut file_writers = Vec::new();
+    let capacity = sample_rate as usize * usize::from(channels);
+
+    for (input, path) in file_inputs {
+        let (tap, consumer) = FileTap::new(capacity);
+        let writer = FileSink::new(path, sample_rate, channels, consumer);
+
+        runtime.add_file_tap(indices[&input], tap);
+        file_writers.push(writer);
+    }
+
     let mut plot_readers = Vec::new();
 
     for (id, input) in plot_inputs {
@@ -75,6 +102,7 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
         runtime,
         sample_rate,
         channels,
+        file_writers,
         plot_readers,
     }
 }
@@ -99,7 +127,9 @@ fn compile_node(
             input: indices[&input_node(graph, node, 0)],
             gain: dsp.clone(),
         },
-        Node::AudioSink | Node::TimePlot(_) | Node::FftPlot(_) => unreachable!(),
+        Node::FileSink { .. } | Node::AudioSink | Node::TimePlot(_) | Node::FftPlot(_) => {
+            unreachable!()
+        }
     }
 }
 

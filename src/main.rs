@@ -5,14 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
-    Button, CentralPanel, Color32, DragValue, Frame, Key, Pos2, Slider, Ui, Visuals,
+    Button, CentralPanel, Color32, DragValue, Frame, Key, Pos2, Slider, TextEdit, Ui, Visuals, vec2,
 };
 use eframe::{App, NativeOptions};
 use egui_plot::{Line, Plot, PlotPoints};
 use egui_snarl::ui::{PinInfo, SnarlPin, SnarlStyle, SnarlViewer, SnarlWidget};
 use egui_snarl::{InPin, NodeId, OutPin, Snarl};
 
-use dsp::{GeneratorParams, PLOT_SAMPLES, PlotReader, RuntimeGraph};
+use dsp::{FileSinkThread, GeneratorParams, PLOT_SAMPLES, PlotReader, RuntimeGraph};
 use graph_compiler::CompiledGraph;
 
 enum Node {
@@ -20,6 +20,7 @@ enum Node {
     FileSource { path: String },
     Sum,
     Gain(dsp::Gain),
+    FileSink { path: String },
     AudioSink,
     TimePlot(Option<PlotData>),
     FftPlot(Option<FftPlotData>),
@@ -47,6 +48,7 @@ impl SnarlViewer<Node> for GraphViewer {
             Node::FileSource { .. } => "File Source".into(),
             Node::Sum => "Sum".into(),
             Node::Gain(_) => "Gain".into(),
+            Node::FileSink { .. } => "File Sink".into(),
             Node::AudioSink => "Audio Sink".into(),
             Node::TimePlot(_) => "Time Plot".into(),
             Node::FftPlot(_) => "FFT Plot".into(),
@@ -57,7 +59,11 @@ impl SnarlViewer<Node> for GraphViewer {
         match node {
             Node::Generator(_) | Node::FileSource { .. } => 0,
             Node::Sum => 2,
-            Node::Gain(_) | Node::AudioSink | Node::TimePlot(_) | Node::FftPlot(_) => 1,
+            Node::Gain(_)
+            | Node::FileSink { .. }
+            | Node::AudioSink
+            | Node::TimePlot(_)
+            | Node::FftPlot(_) => 1,
         }
     }
 
@@ -65,7 +71,7 @@ impl SnarlViewer<Node> for GraphViewer {
         match node {
             Node::Generator(_) | Node::FileSource { .. } | Node::Gain(_) => 1,
             Node::Sum => 1,
-            Node::AudioSink | Node::TimePlot(_) | Node::FftPlot(_) => 0,
+            Node::FileSink { .. } | Node::AudioSink | Node::TimePlot(_) | Node::FftPlot(_) => 0,
         }
     }
 
@@ -163,9 +169,9 @@ impl SnarlViewer<Node> for GraphViewer {
                     }
                 });
             }
-            Node::FileSource { path } => {
+            Node::FileSource { path } | Node::FileSink { path } => {
                 ui.label("Path:");
-                ui.text_edit_singleline(path);
+                ui.add(TextEdit::singleline(path).min_size(vec2(300.0, 0.0)));
             }
             Node::Sum => {}
             Node::Gain(dsp) => {
@@ -280,6 +286,16 @@ impl SnarlViewer<Node> for GraphViewer {
             ui.close();
         }
 
+        if ui.button("File Sink").clicked() {
+            snarl.insert_node(
+                pos,
+                Node::FileSink {
+                    path: String::new(),
+                },
+            );
+            ui.close();
+        }
+
         if ui.button("Audio Sink").clicked() {
             snarl.insert_node(pos, Node::AudioSink);
             ui.close();
@@ -303,8 +319,14 @@ impl SnarlViewer<Node> for GraphViewer {
 }
 
 enum Execution {
-    Audio { _sink: dsp::AudioSink },
-    Analytical { runtime: RuntimeGraph, frame: usize },
+    Audio {
+        _sink: dsp::AudioSink,
+        _file_thread: FileSinkThread,
+    },
+    Analytical {
+        runtime: RuntimeGraph,
+        frame: usize,
+    },
 }
 
 struct GhostAnalyzer {
@@ -318,6 +340,7 @@ impl GhostAnalyzer {
             mut runtime,
             sample_rate,
             channels,
+            file_writers,
             plot_readers,
         } = graph_compiler::compile(&self.graph);
 
@@ -342,10 +365,13 @@ impl GhostAnalyzer {
         }
 
         self.execution = Some(if runtime.has_output() {
+            let file_thread = FileSinkThread::start(file_writers);
+
             Execution::Audio {
                 _sink: dsp::AudioSink::start(sample_rate, channels, move |output| {
                     runtime.process(output)
                 }),
+                _file_thread: file_thread,
             }
         } else {
             runtime.process_window(0);

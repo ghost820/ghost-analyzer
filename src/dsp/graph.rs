@@ -1,4 +1,5 @@
 use super::file_source::FileSource;
+use super::file_tap::FileTap;
 use super::gain::Gain;
 use super::generator::Generator;
 use super::plot_tap::{PLOT_SAMPLES, PlotTap};
@@ -16,6 +17,7 @@ pub enum RuntimeNode {
 pub struct RuntimeGraph {
     nodes: Vec<RuntimeNode>,
     buffers: Vec<f32>,
+    file_taps: Vec<(usize, FileTap)>,
     plot_taps: Vec<(usize, PlotTap)>,
     block_size: usize,
     output_node: Option<usize>,
@@ -25,11 +27,13 @@ impl RuntimeGraph {
     pub fn new(nodes: Vec<RuntimeNode>, output_node: Option<usize>, channels: u16) -> Self {
         let block_size = BLOCK_FRAMES * usize::from(channels);
         let buffers = vec![0.0; nodes.len() * block_size];
+        let file_taps = vec![];
         let plot_taps = vec![];
 
         Self {
             nodes,
             buffers,
+            file_taps,
             plot_taps,
             block_size,
             output_node,
@@ -90,6 +94,11 @@ impl RuntimeGraph {
             }
         }
 
+        for (input, tap) in &mut self.file_taps {
+            let offset = *input * self.block_size;
+            tap.process(&self.buffers[offset..offset + len]);
+        }
+
         for (input, tap) in &mut self.plot_taps {
             let offset = *input * self.block_size;
             tap.process(&self.buffers[offset..offset + len]);
@@ -104,6 +113,10 @@ impl RuntimeGraph {
                 _ => {}
             }
         }
+    }
+
+    pub fn add_file_tap(&mut self, input: usize, tap: FileTap) {
+        self.file_taps.push((input, tap));
     }
 
     pub fn add_plot_tap(&mut self, input: usize, tap: PlotTap) {

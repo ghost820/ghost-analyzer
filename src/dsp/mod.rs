@@ -1,5 +1,7 @@
 mod audio_sink;
+mod file_sink;
 mod file_source;
+mod file_tap;
 mod gain;
 mod generator;
 mod graph;
@@ -8,7 +10,9 @@ mod spectrum;
 mod sum;
 
 pub use audio_sink::AudioSink;
+pub use file_sink::{FileSink, FileSinkThread};
 pub use file_source::FileSource;
+pub use file_tap::FileTap;
 pub use gain::Gain;
 pub use generator::{Generator, GeneratorParams};
 pub use graph::{RuntimeGraph, RuntimeNode};
