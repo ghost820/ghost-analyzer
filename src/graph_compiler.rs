@@ -13,17 +13,25 @@ pub struct CompiledGraph {
     pub channels: u16,
     pub file_writers: Vec<FileSink>,
     pub plot_readers: Vec<(NodeId, PlotReader)>,
+    pub sink: Option<OutputSink>,
+}
+
+pub enum OutputSink {
+    Null,
+    Audio,
 }
 
 pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
-    let sink = graph
-        .node_ids()
-        .find_map(|(id, node)| matches!(node, Node::AudioSink).then_some(id));
+    let sink = graph.node_ids().find_map(|(id, node)| match node {
+        Node::NullSink => Some((id, OutputSink::Null)),
+        Node::AudioSink => Some((id, OutputSink::Audio)),
+        _ => None,
+    });
 
     let mut visited = HashSet::new();
     let mut order = Vec::new();
 
-    let output = sink.map(|id| input_node(graph, id, 0));
+    let output = sink.as_ref().map(|(id, _)| input_node(graph, *id, 0));
 
     if let Some(node) = output {
         visit_node(graph, node, &mut visited, &mut order);
@@ -104,6 +112,7 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
         channels,
         file_writers,
         plot_readers,
+        sink: sink.map(|(_, sink)| sink),
     }
 }
 
@@ -135,7 +144,11 @@ fn compile_node(
             input: indices[&input_node(graph, node, 0)],
             gain: dsp.clone(),
         },
-        Node::FileSink { .. } | Node::AudioSink | Node::TimePlot(_) | Node::FftPlot(_) => {
+        Node::FileSink { .. }
+        | Node::NullSink
+        | Node::AudioSink
+        | Node::TimePlot(_)
+        | Node::FftPlot(_) => {
             unreachable!()
         }
     }

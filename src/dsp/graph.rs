@@ -62,27 +62,41 @@ impl RuntimeGraph {
         let offset = self.output_node.unwrap() * self.block_size;
 
         for chunk in output.chunks_mut(self.block_size) {
-            let frames = chunk.len() / self.channels;
-
-            let count = match &mut self.remaining_frames {
-                Some(remaining) => {
-                    let count = frames.min(*remaining);
-                    *remaining -= count;
-                    count
-                }
-                None => frames,
-            };
-
-            let len = count * self.channels;
+            let len = self.process_frames(chunk.len() / self.channels, false);
             let (signal, padding) = chunk.split_at_mut(len);
 
-            if len != 0 {
-                self.process_block(len);
-                signal.copy_from_slice(&self.buffers[offset..offset + len]);
-            }
-
+            signal.copy_from_slice(&self.buffers[offset..offset + len]);
             padding.fill(0.0);
         }
+    }
+
+    pub fn process_next_block(&mut self) {
+        self.process_frames(BLOCK_FRAMES, true);
+    }
+
+    fn process_frames(&mut self, frames: usize, blocking: bool) -> usize {
+        let count = match &mut self.remaining_frames {
+            Some(remaining) => {
+                let count = frames.min(*remaining);
+                *remaining -= count;
+                count
+            }
+            None => frames,
+        };
+
+        let len = count * self.channels;
+
+        if len != 0 {
+            if blocking {
+                for (_, tap) in &self.file_taps {
+                    tap.wait_for_space(len);
+                }
+            }
+
+            self.process_block(len);
+        }
+
+        len
     }
 
     pub fn process_window(&mut self, frame: usize) {

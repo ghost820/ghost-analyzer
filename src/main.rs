@@ -14,7 +14,7 @@ use egui_snarl::ui::{PinInfo, SnarlPin, SnarlStyle, SnarlViewer, SnarlWidget};
 use egui_snarl::{InPin, NodeId, OutPin, Snarl};
 
 use dsp::{FileSinkThread, GeneratorParams, PLOT_SAMPLES, PlotReader, RuntimeGraph};
-use graph_compiler::CompiledGraph;
+use graph_compiler::{CompiledGraph, OutputSink};
 
 enum Node {
     Generator {
@@ -30,6 +30,7 @@ enum Node {
     FileSink {
         path: String,
     },
+    NullSink,
     AudioSink,
     TimePlot(Option<PlotData>),
     FftPlot(Option<FftPlotData>),
@@ -59,6 +60,7 @@ impl SnarlViewer<Node> for GraphViewer {
             Node::Sum => "Sum".into(),
             Node::Gain(_) => "Gain".into(),
             Node::FileSink { .. } => "File Sink".into(),
+            Node::NullSink => "Null Sink".into(),
             Node::AudioSink => "Audio Sink".into(),
             Node::TimePlot(_) => "Time Plot".into(),
             Node::FftPlot(_) => "FFT Plot".into(),
@@ -71,6 +73,7 @@ impl SnarlViewer<Node> for GraphViewer {
             Node::Sum => 2,
             Node::Gain(_)
             | Node::FileSink { .. }
+            | Node::NullSink
             | Node::AudioSink
             | Node::TimePlot(_)
             | Node::FftPlot(_) => 1,
@@ -81,7 +84,11 @@ impl SnarlViewer<Node> for GraphViewer {
         match node {
             Node::Generator { .. } | Node::FileSource { .. } | Node::Gain(_) => 1,
             Node::Sum => 1,
-            Node::FileSink { .. } | Node::AudioSink | Node::TimePlot(_) | Node::FftPlot(_) => 0,
+            Node::FileSink { .. }
+            | Node::NullSink
+            | Node::AudioSink
+            | Node::TimePlot(_)
+            | Node::FftPlot(_) => 0,
         }
     }
 
@@ -106,7 +113,7 @@ impl SnarlViewer<Node> for GraphViewer {
     }
 
     fn has_body(&mut self, node: &Node) -> bool {
-        !matches!(node, Node::Sum | Node::AudioSink)
+        !matches!(node, Node::Sum | Node::NullSink | Node::AudioSink)
     }
 
     fn show_body(
@@ -211,7 +218,7 @@ impl SnarlViewer<Node> for GraphViewer {
                 ui.label("Path:");
                 ui.add(TextEdit::singleline(path).min_size(vec2(300.0, 0.0)));
             }
-            Node::AudioSink => {}
+            Node::NullSink | Node::AudioSink => {}
             Node::TimePlot(data) => {
                 let sample_rate = data
                     .as_ref()
@@ -321,6 +328,11 @@ impl SnarlViewer<Node> for GraphViewer {
             ui.close();
         }
 
+        if ui.button("Null Sink").clicked() {
+            snarl.insert_node(pos, Node::NullSink);
+            ui.close();
+        }
+
         if ui.button("Audio Sink").clicked() {
             snarl.insert_node(pos, Node::AudioSink);
             ui.close();
@@ -344,6 +356,10 @@ impl SnarlViewer<Node> for GraphViewer {
 }
 
 enum Execution {
+    Null {
+        sink: dsp::NullSink,
+        _file_thread: FileSinkThread,
+    },
     Audio {
         sink: dsp::AudioSink,
         _file_thread: FileSinkThread,
@@ -367,6 +383,7 @@ impl GhostAnalyzer {
             channels,
             file_writers,
             plot_readers,
+            sink,
         } = graph_compiler::compile(&self.graph);
 
         for (id, reader) in plot_readers {
@@ -389,20 +406,34 @@ impl GhostAnalyzer {
             }
         }
 
-        self.execution = Some(if runtime.has_output() {
-            let file_thread = FileSinkThread::start(file_writers);
+        self.execution = Some(match sink {
+            Some(OutputSink::Null) => {
+                let file_thread = FileSinkThread::start(file_writers);
 
-            Execution::Audio {
-                sink: dsp::AudioSink::start(sample_rate, channels, move |output| {
-                    runtime.process(output);
-                    runtime.is_finished()
-                }),
-                _file_thread: file_thread,
+                Execution::Null {
+                    sink: dsp::NullSink::start(move || {
+                        runtime.process_next_block();
+                        runtime.is_finished()
+                    }),
+                    _file_thread: file_thread,
+                }
             }
-        } else {
-            runtime.process_window(0);
+            Some(OutputSink::Audio) => {
+                let file_thread = FileSinkThread::start(file_writers);
 
-            Execution::Analytical { runtime, frame: 0 }
+                Execution::Audio {
+                    sink: dsp::AudioSink::start(sample_rate, channels, move |output| {
+                        runtime.process(output);
+                        runtime.is_finished()
+                    }),
+                    _file_thread: file_thread,
+                }
+            }
+            None => {
+                runtime.process_window(0);
+
+                Execution::Analytical { runtime, frame: 0 }
+            }
         });
     }
 
@@ -421,8 +452,14 @@ impl GhostAnalyzer {
 
 impl App for GhostAnalyzer {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        if let Some(Execution::Audio { sink, .. }) = &self.execution {
-            if sink.is_finished() {
+        let finished = match &self.execution {
+            Some(Execution::Null { sink, .. }) => Some(sink.is_finished()),
+            Some(Execution::Audio { sink, .. }) => Some(sink.is_finished()),
+            _ => None,
+        };
+
+        if let Some(finished) = finished {
+            if finished {
                 self.stop();
             } else {
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
@@ -473,11 +510,11 @@ impl App for GhostAnalyzer {
 
                 let analytical = match &self.execution {
                     Some(Execution::Analytical { .. }) => true,
-                    Some(Execution::Audio { .. }) => false,
+                    Some(Execution::Null { .. } | Execution::Audio { .. }) => false,
                     None => !self
                         .graph
                         .node_ids()
-                        .any(|(_, node)| matches!(node, Node::AudioSink)),
+                        .any(|(_, node)| matches!(node, Node::NullSink | Node::AudioSink)),
                 };
 
                 let mut viewer = GraphViewer {
