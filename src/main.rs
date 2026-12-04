@@ -5,19 +5,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
-    Button, CentralPanel, Checkbox, Color32, DragValue, Frame, Key, Pos2, Slider, TextEdit, Ui,
-    Visuals, vec2,
+    Button, CentralPanel, Checkbox, Color32, ComboBox, DragValue, Frame, Key, Pos2, Slider,
+    TextEdit, Ui, Visuals, vec2,
 };
 use eframe::{App, NativeOptions};
 use egui_plot::{Line, Plot, PlotPoints};
 use egui_snarl::ui::{PinInfo, SnarlPin, SnarlStyle, SnarlViewer, SnarlWidget};
 use egui_snarl::{InPin, NodeId, OutPin, Snarl};
 
-use dsp::{FileSinkThread, GeneratorParams, PLOT_SAMPLES, PlotReader, RuntimeGraph};
+use dsp::{FileSinkThread, GeneratorParams, PLOT_SAMPLES, PlotReader, RuntimeGraph, SignalType};
 use graph_compiler::{CompiledGraph, OutputSink};
 
 enum Node {
     Generator {
+        signal_type: SignalType,
         params: Arc<GeneratorParams>,
         loop_enabled: bool,
     },
@@ -126,10 +127,23 @@ impl SnarlViewer<Node> for GraphViewer {
     ) {
         match &mut snarl[node] {
             Node::Generator {
+                signal_type,
                 params,
                 loop_enabled,
             } => {
                 ui.vertical(|ui| {
+                    ui.add_enabled_ui(!self.running, |ui| {
+                        ComboBox::from_id_salt(("signal_type", node))
+                            .selected_text(match signal_type {
+                                SignalType::Real => "Real",
+                                SignalType::Complex => "Complex",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(signal_type, SignalType::Real, "Real");
+                                ui.selectable_value(signal_type, SignalType::Complex, "Complex");
+                            });
+                    });
+
                     let mut amplitude = params.amplitude();
                     let mut frequency = params.frequency();
                     let mut phase = params.phase();
@@ -290,6 +304,7 @@ impl SnarlViewer<Node> for GraphViewer {
             snarl.insert_node(
                 pos,
                 Node::Generator {
+                    signal_type: SignalType::Real,
                     params: Arc::new(GeneratorParams::new(1.0, 1000.0, 0.0, PLOT_SAMPLES)),
                     loop_enabled: true,
                 },

@@ -2,6 +2,8 @@ use std::f32::consts::TAU;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
+use super::signal::{SignalFormat, SignalType};
+
 pub struct GeneratorParams {
     amplitude: AtomicU32,
     frequency: AtomicU32,
@@ -54,7 +56,7 @@ impl GeneratorParams {
 
 pub struct Generator {
     pub sample_rate: u32,
-    pub channels: u16,
+    pub format: SignalFormat,
     params: Arc<GeneratorParams>,
     phase: f32,
     position: usize,
@@ -64,7 +66,7 @@ pub struct Generator {
 impl Generator {
     pub fn new(
         sample_rate: u32,
-        channels: u16,
+        format: SignalFormat,
         params: Arc<GeneratorParams>,
         loop_enabled: bool,
     ) -> Self {
@@ -72,7 +74,7 @@ impl Generator {
 
         Self {
             sample_rate,
-            channels,
+            format,
             params,
             phase: 0.0,
             position: 0,
@@ -87,8 +89,8 @@ impl Generator {
 
         let step = TAU * frequency / self.sample_rate as f32;
 
-        let channels = usize::from(self.channels);
-        let frames = output.len() / channels;
+        let frame_width = self.format.frame_width();
+        let frames = output.len() / frame_width;
 
         let count = match self.realtime_frame_count {
             Some(limit) => {
@@ -99,12 +101,22 @@ impl Generator {
             None => frames,
         };
 
-        let (signal, padding) = output.split_at_mut(count * channels);
+        let (signal, padding) = output.split_at_mut(count * frame_width);
 
-        for frame in signal.chunks_exact_mut(channels) {
-            let sample = amplitude * (self.phase + phase).sin();
+        for frame in signal.chunks_exact_mut(frame_width) {
+            let theta = self.phase + phase;
 
-            frame.fill(sample);
+            match self.format.signal_type {
+                SignalType::Real => {
+                    frame.fill(amplitude * theta.sin());
+                }
+                SignalType::Complex => {
+                    let (sin, cos) = theta.sin_cos();
+
+                    frame[0] = amplitude * cos;
+                    frame[1] = amplitude * sin;
+                }
+            }
 
             self.phase = (self.phase + step).rem_euclid(TAU);
         }
@@ -119,17 +131,27 @@ impl Generator {
 
         let step = std::f64::consts::TAU * frequency / self.sample_rate as f64;
 
-        let channels = usize::from(self.channels);
-        let frames = output.len() / channels;
+        let frame_width = self.format.frame_width();
+        let frames = output.len() / frame_width;
         let count = frames.min(self.frame_count().saturating_sub(self.position));
 
-        let (signal, padding) = output.split_at_mut(count * channels);
+        let (signal, padding) = output.split_at_mut(count * frame_width);
 
-        for (i, frame) in signal.chunks_exact_mut(channels).enumerate() {
+        for (i, frame) in signal.chunks_exact_mut(frame_width).enumerate() {
             let n = (self.position + i) as f64;
-            let sample = amplitude * (step * n + phase).sin() as f32;
+            let theta = step * n + phase;
 
-            frame.fill(sample);
+            match self.format.signal_type {
+                SignalType::Real => {
+                    frame.fill(amplitude * theta.sin() as f32);
+                }
+                SignalType::Complex => {
+                    let (sin, cos) = theta.sin_cos();
+
+                    frame[0] = amplitude * cos as f32;
+                    frame[1] = amplitude * sin as f32;
+                }
+            }
         }
 
         padding.fill(0.0);

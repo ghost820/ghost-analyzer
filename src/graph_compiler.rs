@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
 
-use egui_snarl::{InPinId, NodeId, Snarl};
+use egui_snarl::{InPinId, NodeId, OutPinId, Snarl};
 use hound::WavReader;
 
 use crate::Node;
-use crate::dsp::FileSink;
-use crate::dsp::{self, FileTap, PlotReader, PlotTap, RuntimeGraph, RuntimeNode};
+use crate::dsp::{
+    self, FileSink, FileTap, PlotReader, PlotTap, RuntimeGraph, RuntimeNode, RuntimeOperation,
+    SignalFormat, SignalType,
+};
 
 pub struct CompiledGraph {
     pub runtime: RuntimeGraph,
@@ -31,10 +33,10 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
     let mut visited = HashSet::new();
     let mut order = Vec::new();
 
-    let output = sink.as_ref().map(|(id, _)| input_node(graph, *id, 0));
+    let output = sink.as_ref().map(|(id, _)| input_source(graph, *id, 0));
 
-    if let Some(node) = output {
-        visit_node(graph, node, &mut visited, &mut order);
+    if let Some(output) = output {
+        visit_node(graph, output.node, &mut visited, &mut order);
     }
 
     let mut file_inputs = Vec::new();
@@ -42,9 +44,9 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
     if output.is_some() {
         for (id, node) in graph.node_ids() {
             if let Node::FileSink { path } = node {
-                let input = input_node(graph, id, 0);
+                let input = input_source(graph, id, 0);
 
-                visit_node(graph, input, &mut visited, &mut order);
+                visit_node(graph, input.node, &mut visited, &mut order);
                 file_inputs.push((input, path));
             }
         }
@@ -54,9 +56,9 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
 
     for (id, node) in graph.node_ids() {
         if matches!(node, Node::TimePlot(_) | Node::FftPlot(_)) {
-            let input = input_node(graph, id, 0);
+            let input = input_source(graph, id, 0);
 
-            visit_node(graph, input, &mut visited, &mut order);
+            visit_node(graph, input.node, &mut visited, &mut order);
             plot_inputs.push((id, input));
         }
     }
@@ -74,37 +76,65 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
 
     let mut nodes = Vec::with_capacity(order.len());
     let mut indices = HashMap::new();
+    let mut buffer_formats = Vec::new();
 
     for node in order {
-        let runtime_node = compile_node(graph, node, &indices, sample_rate, channels);
+        let operation = compile_node(graph, node, &indices, sample_rate, channels);
 
-        indices.insert(node, nodes.len());
-        nodes.push(runtime_node);
+        let format = match &operation {
+            RuntimeOperation::Generator(generator) => generator.format,
+            RuntimeOperation::FileSource(source) => SignalFormat {
+                signal_type: SignalType::Real,
+                channels: source.channels,
+            },
+            RuntimeOperation::Gain { input, .. } => buffer_formats[*input],
+            RuntimeOperation::Sum { a, .. } => buffer_formats[*a],
+        };
+
+        let first_output = buffer_formats.len();
+
+        indices.insert(OutPinId { node, output: 0 }, first_output);
+        buffer_formats.push(format);
+
+        nodes.push(RuntimeNode {
+            first_output,
+            operation,
+        });
     }
 
     let output_idx = output.map(|id| indices[&id]);
 
-    let mut runtime = RuntimeGraph::new(nodes, output_idx, channels);
+    let mut runtime = RuntimeGraph::new(nodes, &buffer_formats, output_idx);
 
     let mut file_writers = Vec::new();
-    let capacity = sample_rate as usize * usize::from(channels);
 
     for (input, path) in file_inputs {
-        let (tap, consumer) = FileTap::new(capacity);
-        let writer = FileSink::new(path, sample_rate, channels, consumer);
+        let index = indices[&input];
+        let format = buffer_formats[index];
+        let capacity = sample_rate as usize * format.frame_width();
 
-        runtime.add_file_tap(indices[&input], tap);
+        let (tap, consumer) = FileTap::new(capacity);
+        let writer = FileSink::new(path, sample_rate, format.channels, consumer);
+
+        runtime.add_file_tap(index, tap);
         file_writers.push(writer);
     }
 
     let mut plot_readers = Vec::new();
 
     for (id, input) in plot_inputs {
-        let (tap, reader) = PlotTap::new(channels);
+        let index = indices[&input];
+        let format = buffer_formats[index];
 
-        runtime.add_plot_tap(indices[&input], tap);
+        let (tap, reader) = PlotTap::new(format.channels);
+
+        runtime.add_plot_tap(index, tap);
         plot_readers.push((id, reader));
     }
+
+    let channels = output_idx
+        .map(|index| buffer_formats[index].channels)
+        .unwrap_or(channels);
 
     CompiledGraph {
         runtime,
@@ -119,29 +149,36 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
 fn compile_node(
     graph: &Snarl<Node>,
     node: NodeId,
-    indices: &HashMap<NodeId, usize>,
+    indices: &HashMap<OutPinId, usize>,
     sample_rate: u32,
     channels: u16,
-) -> RuntimeNode {
+) -> RuntimeOperation {
     match &graph[node] {
         Node::Generator {
+            signal_type,
             params,
             loop_enabled,
-        } => RuntimeNode::Generator(dsp::Generator::new(
+        } => RuntimeOperation::Generator(dsp::Generator::new(
             sample_rate,
-            channels,
+            SignalFormat {
+                signal_type: *signal_type,
+                channels: match signal_type {
+                    SignalType::Real => channels,
+                    SignalType::Complex => 1,
+                },
+            },
             params.clone(),
             *loop_enabled,
         )),
         Node::FileSource { path, loop_enabled } => {
-            RuntimeNode::FileSource(dsp::FileSource::new(path, *loop_enabled))
+            RuntimeOperation::FileSource(dsp::FileSource::new(path, *loop_enabled))
         }
-        Node::Sum => RuntimeNode::Sum {
-            a: indices[&input_node(graph, node, 0)],
-            b: indices[&input_node(graph, node, 1)],
+        Node::Sum => RuntimeOperation::Sum {
+            a: indices[&input_source(graph, node, 0)],
+            b: indices[&input_source(graph, node, 1)],
         },
-        Node::Gain(dsp) => RuntimeNode::Gain {
-            input: indices[&input_node(graph, node, 0)],
+        Node::Gain(dsp) => RuntimeOperation::Gain {
+            input: indices[&input_source(graph, node, 0)],
             gain: dsp.clone(),
         },
         Node::FileSink { .. }
@@ -173,6 +210,6 @@ fn visit_node(
     order.push(node);
 }
 
-fn input_node(graph: &Snarl<Node>, node: NodeId, input: usize) -> NodeId {
-    graph.in_pin(InPinId { node, input }).remotes[0].node
+fn input_source(graph: &Snarl<Node>, node: NodeId, input: usize) -> OutPinId {
+    graph.in_pin(InPinId { node, input }).remotes[0]
 }

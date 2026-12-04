@@ -7,6 +7,7 @@ mod generator;
 mod graph;
 mod null_sink;
 mod plot_tap;
+mod signal;
 mod spectrum;
 mod sum;
 
@@ -16,7 +17,8 @@ pub use file_source::FileSource;
 pub use file_tap::FileTap;
 pub use gain::Gain;
 pub use generator::{Generator, GeneratorParams};
-pub use graph::{RuntimeGraph, RuntimeNode};
+pub use graph::{RuntimeGraph, RuntimeNode, RuntimeOperation};
 pub use null_sink::NullSink;
 pub use plot_tap::{PLOT_SAMPLES, PlotReader, PlotTap};
+pub use signal::{SignalFormat, SignalType};
 pub use spectrum::Spectrum;
