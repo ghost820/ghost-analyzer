@@ -1,42 +1,71 @@
+use super::conversion;
 use super::file_source::FileSource;
 use super::file_tap::FileTap;
 use super::gain::Gain;
 use super::generator::Generator;
 use super::plot_tap::{PLOT_SAMPLES, PlotTap};
+use super::signal::SignalFormat;
 use super::sum;
 
 const BLOCK_FRAMES: usize = 256;
 
-pub enum RuntimeNode {
+pub struct RuntimeNode {
+    pub first_output: usize,
+    pub operation: RuntimeOperation,
+}
+
+pub enum RuntimeOperation {
     Generator(Generator),
     FileSource(FileSource),
+    RealToComplex { i: usize, q: usize },
+    ComplexToReal { input: usize },
     Sum { a: usize, b: usize },
     Gain { input: usize, gain: Gain },
 }
 
+struct BufferLayout {
+    offset: usize,
+    frame_width: usize,
+}
+
 pub struct RuntimeGraph {
-    channels: usize,
     nodes: Vec<RuntimeNode>,
     buffers: Vec<f32>,
+    buffer_layouts: Vec<BufferLayout>,
     file_taps: Vec<(usize, FileTap)>,
     plot_taps: Vec<(usize, PlotTap)>,
-    block_size: usize,
     output_node: Option<usize>,
     remaining_frames: Option<usize>,
 }
 
 impl RuntimeGraph {
-    pub fn new(nodes: Vec<RuntimeNode>, output_node: Option<usize>, channels: u16) -> Self {
-        let block_size = BLOCK_FRAMES * usize::from(channels);
-        let buffers = vec![0.0; nodes.len() * block_size];
+    pub fn new(
+        nodes: Vec<RuntimeNode>,
+        buffer_formats: &[SignalFormat],
+        output_node: Option<usize>,
+    ) -> Self {
+        let mut buffer_layouts = Vec::with_capacity(buffer_formats.len());
+        let mut offset = 0;
+
+        for &format in buffer_formats {
+            let layout = BufferLayout {
+                offset,
+                frame_width: format.frame_width(),
+            };
+
+            offset += BLOCK_FRAMES * layout.frame_width;
+            buffer_layouts.push(layout);
+        }
+
+        let buffers = vec![0.0; offset];
         let file_taps = vec![];
         let plot_taps = vec![];
 
         let remaining_frames = if output_node.is_some() {
             nodes.iter().try_fold(0, |max_frames, node| {
-                let count = match node {
-                    RuntimeNode::Generator(generator) => generator.realtime_frame_count(),
-                    RuntimeNode::FileSource(source) => source.realtime_frame_count(),
+                let count = match &node.operation {
+                    RuntimeOperation::Generator(generator) => generator.realtime_frame_count(),
+                    RuntimeOperation::FileSource(source) => source.realtime_frame_count(),
                     _ => return Some(max_frames),
                 }?;
 
@@ -47,22 +76,26 @@ impl RuntimeGraph {
         };
 
         Self {
-            channels: usize::from(channels),
             nodes,
             buffers,
+            buffer_layouts,
             file_taps,
             plot_taps,
-            block_size,
             output_node,
             remaining_frames,
         }
     }
 
     pub fn process(&mut self, output: &mut [f32]) {
-        let offset = self.output_node.unwrap() * self.block_size;
+        let layout = &self.buffer_layouts[self.output_node.unwrap()];
+        let offset = layout.offset;
+        let frame_width = layout.frame_width;
+        let block_size = BLOCK_FRAMES * frame_width;
 
-        for chunk in output.chunks_mut(self.block_size) {
-            let len = self.process_frames(chunk.len() / self.channels, false);
+        for chunk in output.chunks_mut(block_size) {
+            let frames = self.process_frames(chunk.len() / frame_width, false);
+            let len = frames * frame_width;
+
             let (signal, padding) = chunk.split_at_mut(len);
 
             signal.copy_from_slice(&self.buffers[offset..offset + len]);
@@ -84,79 +117,107 @@ impl RuntimeGraph {
             None => frames,
         };
 
-        let len = count * self.channels;
-
-        if len != 0 {
+        if count != 0 {
             if blocking {
-                for (_, tap) in &self.file_taps {
+                for (input, tap) in &self.file_taps {
+                    let len = count * self.buffer_layouts[*input].frame_width;
                     tap.wait_for_space(len);
                 }
             }
 
-            self.process_block(len);
+            self.process_block(count);
         }
 
-        len
+        count
     }
 
     pub fn process_window(&mut self, frame: usize) {
         self.seek_frame(frame);
 
         for _ in 0..PLOT_SAMPLES / BLOCK_FRAMES {
-            self.process_block(self.block_size);
+            self.process_block(BLOCK_FRAMES);
         }
     }
 
-    pub fn process_block(&mut self, len: usize) {
-        for (index, node) in self.nodes.iter_mut().enumerate() {
-            let offset = index * self.block_size;
+    pub fn process_block(&mut self, frames: usize) {
+        for node in &mut self.nodes {
+            let layout = &self.buffer_layouts[node.first_output];
+            let offset = layout.offset;
+            let len = frames * layout.frame_width;
+
             let (previous, current) = self.buffers.split_at_mut(offset);
             let target = &mut current[..len];
 
-            match node {
-                RuntimeNode::Generator(generator) => {
+            match &mut node.operation {
+                RuntimeOperation::Generator(generator) => {
                     if self.output_node.is_some() {
                         generator.process(target);
                     } else {
                         generator.process_analytical(target);
                     }
                 }
-                RuntimeNode::FileSource(source) => {
+                RuntimeOperation::FileSource(source) => {
                     if self.output_node.is_some() {
                         source.process(target);
                     } else {
                         source.process_finite(target);
                     }
                 }
-                RuntimeNode::Sum { a, b } => {
-                    let a = *a * self.block_size;
-                    let b = *b * self.block_size;
+                RuntimeOperation::RealToComplex { i, q } => {
+                    let i = self.buffer_layouts[*i].offset;
+                    let q = self.buffer_layouts[*q].offset;
+
+                    conversion::real_to_complex(
+                        &previous[i..i + frames],
+                        &previous[q..q + frames],
+                        target,
+                    );
+                }
+                RuntimeOperation::ComplexToReal { input } => {
+                    let input_offset = self.buffer_layouts[*input].offset;
+                    let q_offset = self.buffer_layouts[node.first_output + 1].offset;
+
+                    let (i, q) = current.split_at_mut(q_offset - offset);
+
+                    conversion::complex_to_real(
+                        &previous[input_offset..input_offset + frames * 2],
+                        &mut i[..len],
+                        &mut q[..len],
+                    );
+                }
+                RuntimeOperation::Sum { a, b } => {
+                    let a = self.buffer_layouts[*a].offset;
+                    let b = self.buffer_layouts[*b].offset;
 
                     sum::process(&previous[a..a + len], &previous[b..b + len], target);
                 }
-                RuntimeNode::Gain { input, gain } => {
-                    let offset = *input * self.block_size;
+                RuntimeOperation::Gain { input, gain } => {
+                    let offset = self.buffer_layouts[*input].offset;
                     gain.process(&previous[offset..offset + len], target);
                 }
             }
         }
 
         for (input, tap) in &mut self.file_taps {
-            let offset = *input * self.block_size;
-            tap.process(&self.buffers[offset..offset + len]);
+            let layout = &self.buffer_layouts[*input];
+            let len = frames * layout.frame_width;
+
+            tap.process(&self.buffers[layout.offset..layout.offset + len]);
         }
 
         for (input, tap) in &mut self.plot_taps {
-            let offset = *input * self.block_size;
-            tap.process(&self.buffers[offset..offset + len]);
+            let layout = &self.buffer_layouts[*input];
+            let len = frames * layout.frame_width;
+
+            tap.process(&self.buffers[layout.offset..layout.offset + len]);
         }
     }
 
     pub fn seek_frame(&mut self, frame: usize) {
         for node in &mut self.nodes {
-            match node {
-                RuntimeNode::Generator(generator) => generator.seek_frame(frame),
-                RuntimeNode::FileSource(source) => source.seek_frame(frame),
+            match &mut node.operation {
+                RuntimeOperation::Generator(generator) => generator.seek_frame(frame),
+                RuntimeOperation::FileSource(source) => source.seek_frame(frame),
                 _ => {}
             }
         }
@@ -173,9 +234,9 @@ impl RuntimeGraph {
     pub fn max_window_start(&self) -> usize {
         self.nodes
             .iter()
-            .filter_map(|node| match node {
-                RuntimeNode::Generator(generator) => Some(generator.frame_count()),
-                RuntimeNode::FileSource(source) => Some(source.frame_count()),
+            .filter_map(|node| match &node.operation {
+                RuntimeOperation::Generator(generator) => Some(generator.frame_count()),
+                RuntimeOperation::FileSource(source) => Some(source.frame_count()),
                 _ => None,
             })
             .max()

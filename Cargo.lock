@@ -1312,6 +1312,7 @@ dependencies = [
  "hound",
  "realfft",
  "rtrb",
+ "rustfft",
  "triple_buffer",
 ]
 

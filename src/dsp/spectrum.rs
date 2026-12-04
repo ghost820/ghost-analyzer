@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use realfft::num_complex::Complex32;
 use realfft::{RealFftPlanner, RealToComplex};
+use rustfft::{Fft, FftPlanner};
 
 pub struct Spectrum {
     fft: Arc<dyn RealToComplex<f32>>,
@@ -40,5 +41,41 @@ impl Spectrum {
                 bin.norm() * scale * 2.0
             }
         })
+    }
+}
+
+pub struct ComplexSpectrum {
+    fft: Arc<dyn Fft<f32>>,
+    buffer: Vec<Complex32>,
+    scratch: Vec<Complex32>,
+}
+
+impl ComplexSpectrum {
+    pub fn new(size: usize) -> Self {
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(size);
+
+        Self {
+            buffer: vec![Complex32::default(); size],
+            scratch: vec![Complex32::default(); fft.get_inplace_scratch_len()],
+            fft,
+        }
+    }
+
+    pub fn process(&mut self, samples: &[f32]) -> impl Iterator<Item = f32> + '_ {
+        for (sample, bin) in samples.chunks_exact(2).zip(&mut self.buffer) {
+            *bin = Complex32::new(sample[0], sample[1]);
+        }
+
+        self.fft
+            .process_with_scratch(&mut self.buffer, &mut self.scratch);
+
+        let scale = 1.0 / self.buffer.len() as f32;
+        let (positive, negative) = self.buffer.split_at(self.buffer.len().div_ceil(2));
+
+        negative
+            .iter()
+            .chain(positive)
+            .map(move |bin| bin.norm() * scale)
     }
 }

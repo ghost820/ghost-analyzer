@@ -1,29 +1,45 @@
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use hound::{SampleFormat, WavSpec, WavWriter};
 use rtrb::Consumer;
 
+use super::signal::{SignalFormat, SignalType};
+
 pub struct FileSink {
     consumer: Consumer<f32>,
-    writer: WavWriter<BufWriter<File>>,
+    writer: FileWriter,
+}
+
+enum FileWriter {
+    Wav(WavWriter<BufWriter<File>>),
+    Complex(BufWriter<File>),
 }
 
 impl FileSink {
-    pub fn new(path: &str, sample_rate: u32, channels: u16, consumer: Consumer<f32>) -> Self {
-        let spec = WavSpec {
-            channels,
-            sample_rate,
-            bits_per_sample: 32,
-            sample_format: SampleFormat::Float,
+    pub fn new(
+        path: &str,
+        sample_rate: u32,
+        format: SignalFormat,
+        consumer: Consumer<f32>,
+    ) -> Self {
+        let writer = match format.signal_type {
+            SignalType::Real => {
+                let spec = WavSpec {
+                    channels: format.channels,
+                    sample_rate,
+                    bits_per_sample: 32,
+                    sample_format: SampleFormat::Float,
+                };
+
+                FileWriter::Wav(WavWriter::create(path, spec).unwrap())
+            }
+            SignalType::Complex => FileWriter::Complex(BufWriter::new(File::create(path).unwrap())),
         };
 
-        Self {
-            consumer,
-            writer: WavWriter::create(path, spec).unwrap(),
-        }
+        Self { consumer, writer }
     }
 
     pub fn process(&mut self) -> usize {
@@ -36,8 +52,17 @@ impl FileSink {
         let chunk = self.consumer.read_chunk(count).unwrap();
         let (first, second) = chunk.as_slices();
 
-        for &sample in first.iter().chain(second) {
-            self.writer.write_sample(sample).unwrap();
+        match &mut self.writer {
+            FileWriter::Wav(writer) => {
+                for &sample in first.iter().chain(second) {
+                    writer.write_sample(sample).unwrap();
+                }
+            }
+            FileWriter::Complex(writer) => {
+                for &sample in first.iter().chain(second) {
+                    writer.write_all(&sample.to_le_bytes()).unwrap();
+                }
+            }
         }
 
         chunk.commit_all();
@@ -46,7 +71,14 @@ impl FileSink {
     }
 
     pub fn finalize(self) {
-        self.writer.finalize().unwrap();
+        match self.writer {
+            FileWriter::Wav(writer) => {
+                writer.finalize().unwrap();
+            }
+            FileWriter::Complex(mut writer) => {
+                writer.flush().unwrap();
+            }
+        }
     }
 }
 

@@ -1,33 +1,60 @@
+use std::fs;
+
 use hound::{SampleFormat, WavReader};
+
+use super::signal::{SignalFormat, SignalType};
 
 pub struct FileSource {
     pub sample_rate: u32,
-    pub channels: u16,
+    pub format: SignalFormat,
     samples: Vec<f32>,
     position: usize,
     loop_enabled: bool,
 }
 
 impl FileSource {
-    pub fn new(path: &str, loop_enabled: bool) -> Self {
-        let mut reader = WavReader::open(path).unwrap();
-        let spec = reader.spec();
+    pub fn new(path: &str, sample_rate: u32, loop_enabled: bool) -> Self {
+        let (sample_rate, format, samples) = if path.ends_with(".c32") {
+            let bytes = fs::read(path).unwrap();
 
-        let samples: Vec<f32> = match spec.sample_format {
-            SampleFormat::Float => reader.samples::<f32>().map(|s| s.unwrap()).collect(),
-            SampleFormat::Int => {
-                let scale = 2.0_f32.powi(i32::from(spec.bits_per_sample) - 1);
+            let samples = bytes
+                .chunks_exact(4)
+                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+                .collect();
 
-                reader
-                    .samples::<i32>()
-                    .map(|s| s.unwrap() as f32 / scale)
-                    .collect()
-            }
+            let format = SignalFormat {
+                signal_type: SignalType::Complex,
+                channels: 1,
+            };
+
+            (sample_rate, format, samples)
+        } else {
+            let mut reader = WavReader::open(path).unwrap();
+            let spec = reader.spec();
+
+            let samples = match spec.sample_format {
+                SampleFormat::Float => reader.samples::<f32>().map(|s| s.unwrap()).collect(),
+                SampleFormat::Int => {
+                    let scale = 2.0_f32.powi(i32::from(spec.bits_per_sample) - 1);
+
+                    reader
+                        .samples::<i32>()
+                        .map(|s| s.unwrap() as f32 / scale)
+                        .collect()
+                }
+            };
+
+            let format = SignalFormat {
+                signal_type: SignalType::Real,
+                channels: spec.channels,
+            };
+
+            (spec.sample_rate, format, samples)
         };
 
         Self {
-            sample_rate: spec.sample_rate,
-            channels: spec.channels,
+            sample_rate,
+            format,
             samples,
             position: 0,
             loop_enabled,
@@ -70,11 +97,11 @@ impl FileSource {
     }
 
     pub fn seek_frame(&mut self, frame: usize) {
-        self.position = frame * usize::from(self.channels);
+        self.position = frame * self.format.frame_width();
     }
 
     pub fn frame_count(&self) -> usize {
-        self.samples.len() / usize::from(self.channels)
+        self.samples.len() / self.format.frame_width()
     }
 
     pub fn realtime_frame_count(&self) -> Option<usize> {

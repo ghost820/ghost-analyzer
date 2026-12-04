@@ -5,19 +5,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
-    Button, CentralPanel, Checkbox, Color32, DragValue, Frame, Key, Pos2, Slider, TextEdit, Ui,
-    Visuals, vec2,
+    Button, CentralPanel, Checkbox, Color32, ComboBox, DragValue, Frame, Key, Pos2, Slider,
+    TextEdit, Ui, Visuals, vec2,
 };
 use eframe::{App, NativeOptions};
-use egui_plot::{Line, Plot, PlotPoints};
+use egui_plot::{Legend, Line, Plot, PlotPoints, Points};
 use egui_snarl::ui::{PinInfo, SnarlPin, SnarlStyle, SnarlViewer, SnarlWidget};
 use egui_snarl::{InPin, NodeId, OutPin, Snarl};
 
-use dsp::{FileSinkThread, GeneratorParams, PLOT_SAMPLES, PlotReader, RuntimeGraph};
+use dsp::{FileSinkThread, GeneratorParams, PLOT_SAMPLES, PlotReader, RuntimeGraph, SignalType};
 use graph_compiler::{CompiledGraph, OutputSink};
 
 enum Node {
     Generator {
+        signal_type: SignalType,
         params: Arc<GeneratorParams>,
         loop_enabled: bool,
     },
@@ -25,6 +26,8 @@ enum Node {
         path: String,
         loop_enabled: bool,
     },
+    RealToComplex,
+    ComplexToReal,
     Sum,
     Gain(dsp::Gain),
     FileSink {
@@ -34,16 +37,23 @@ enum Node {
     AudioSink,
     TimePlot(Option<PlotData>),
     FftPlot(Option<FftPlotData>),
+    IqPlot(Option<PlotData>),
 }
 
 struct PlotData {
     reader: PlotReader,
     sample_rate: u32,
+    signal_type: SignalType,
+}
+
+enum PlotSpectrum {
+    Real(dsp::Spectrum),
+    Complex(dsp::ComplexSpectrum),
 }
 
 struct FftPlotData {
     plot: PlotData,
-    spectrum: dsp::Spectrum,
+    spectrum: PlotSpectrum,
 }
 
 struct GraphViewer {
@@ -57,6 +67,8 @@ impl SnarlViewer<Node> for GraphViewer {
         match node {
             Node::Generator { .. } => "Generator".into(),
             Node::FileSource { .. } => "File Source".into(),
+            Node::RealToComplex => "Real To Complex".into(),
+            Node::ComplexToReal => "Complex To Real".into(),
             Node::Sum => "Sum".into(),
             Node::Gain(_) => "Gain".into(),
             Node::FileSink { .. } => "File Sink".into(),
@@ -64,56 +76,86 @@ impl SnarlViewer<Node> for GraphViewer {
             Node::AudioSink => "Audio Sink".into(),
             Node::TimePlot(_) => "Time Plot".into(),
             Node::FftPlot(_) => "FFT Plot".into(),
+            Node::IqPlot(_) => "IQ Plot".into(),
         }
     }
 
     fn inputs(&mut self, node: &Node) -> usize {
         match node {
             Node::Generator { .. } | Node::FileSource { .. } => 0,
-            Node::Sum => 2,
-            Node::Gain(_)
+            Node::RealToComplex | Node::Sum => 2,
+            Node::ComplexToReal
+            | Node::Gain(_)
             | Node::FileSink { .. }
             | Node::NullSink
             | Node::AudioSink
             | Node::TimePlot(_)
-            | Node::FftPlot(_) => 1,
+            | Node::FftPlot(_)
+            | Node::IqPlot(_) => 1,
         }
     }
 
     fn outputs(&mut self, node: &Node) -> usize {
         match node {
             Node::Generator { .. } | Node::FileSource { .. } | Node::Gain(_) => 1,
-            Node::Sum => 1,
+            Node::RealToComplex | Node::Sum => 1,
+            Node::ComplexToReal => 2,
             Node::FileSink { .. }
             | Node::NullSink
             | Node::AudioSink
             | Node::TimePlot(_)
-            | Node::FftPlot(_) => 0,
+            | Node::FftPlot(_)
+            | Node::IqPlot(_) => 0,
         }
     }
 
     fn show_input(
         &mut self,
-        _pin: &InPin,
+        pin: &InPin,
         ui: &mut Ui,
-        _snarl: &mut Snarl<Node>,
+        snarl: &mut Snarl<Node>,
     ) -> impl SnarlPin + 'static {
-        ui.label("In");
+        let label = match &snarl[pin.id.node] {
+            Node::RealToComplex => match pin.id.input {
+                0 => "I",
+                1 => "Q",
+                _ => unreachable!(),
+            },
+            _ => "In",
+        };
+
+        ui.label(label);
         PinInfo::default()
     }
 
     fn show_output(
         &mut self,
-        _pin: &OutPin,
+        pin: &OutPin,
         ui: &mut Ui,
-        _snarl: &mut Snarl<Node>,
+        snarl: &mut Snarl<Node>,
     ) -> impl SnarlPin + 'static {
-        ui.label("Out");
+        let label = match &snarl[pin.id.node] {
+            Node::ComplexToReal => match pin.id.output {
+                0 => "I",
+                1 => "Q",
+                _ => unreachable!(),
+            },
+            _ => "Out",
+        };
+
+        ui.label(label);
         PinInfo::default()
     }
 
     fn has_body(&mut self, node: &Node) -> bool {
-        !matches!(node, Node::Sum | Node::NullSink | Node::AudioSink)
+        !matches!(
+            node,
+            Node::RealToComplex
+                | Node::ComplexToReal
+                | Node::Sum
+                | Node::NullSink
+                | Node::AudioSink
+        )
     }
 
     fn show_body(
@@ -126,10 +168,23 @@ impl SnarlViewer<Node> for GraphViewer {
     ) {
         match &mut snarl[node] {
             Node::Generator {
+                signal_type,
                 params,
                 loop_enabled,
             } => {
                 ui.vertical(|ui| {
+                    ui.add_enabled_ui(!self.running, |ui| {
+                        ComboBox::from_id_salt(("signal_type", node))
+                            .selected_text(match signal_type {
+                                SignalType::Real => "Real",
+                                SignalType::Complex => "Complex",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(signal_type, SignalType::Real, "Real");
+                                ui.selectable_value(signal_type, SignalType::Complex, "Complex");
+                            });
+                    });
+
                     let mut amplitude = params.amplitude();
                     let mut frequency = params.frequency();
                     let mut phase = params.phase();
@@ -202,7 +257,7 @@ impl SnarlViewer<Node> for GraphViewer {
                     ui.add_enabled(!self.running, Checkbox::new(loop_enabled, "Loop"));
                 }
             }
-            Node::Sum => {}
+            Node::RealToComplex | Node::ComplexToReal | Node::Sum => {}
             Node::Gain(dsp) => {
                 let mut value = dsp.gain();
 
@@ -224,34 +279,73 @@ impl SnarlViewer<Node> for GraphViewer {
                     .as_ref()
                     .map_or(48000.0, |data| f64::from(data.sample_rate));
 
-                let points = match data {
+                let (points, quadrature) = match data {
                     Some(data) => {
                         ui.ctx().request_repaint_after(Duration::from_millis(16));
 
-                        data.reader
-                            .read()
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &sample)| [i as f64 / sample_rate, f64::from(sample)])
-                            .collect()
+                        let samples = data.reader.read();
+
+                        match data.signal_type {
+                            SignalType::Real => {
+                                let points = samples
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, &sample)| [i as f64 / sample_rate, f64::from(sample)])
+                                    .collect();
+
+                                (points, None)
+                            }
+                            SignalType::Complex => {
+                                let points = |component: usize| {
+                                    samples
+                                        .chunks_exact(2)
+                                        .enumerate()
+                                        .map(|(i, sample)| {
+                                            [i as f64 / sample_rate, f64::from(sample[component])]
+                                        })
+                                        .collect()
+                                };
+
+                                (points(0), Some(points(1)))
+                            }
+                        }
                     }
-                    None => PlotPoints::default(),
+                    None => (PlotPoints::default(), None),
                 };
 
-                Plot::new(("time_plot", node))
+                let mut plot = Plot::new(("time_plot", node))
                     .width(300.0)
                     .height(150.0)
-                    .x_axis_label("Time [s]")
-                    .show(ui, |plot_ui| {
-                        plot_ui.set_plot_bounds_x(0.0..=PLOT_SAMPLES as f64 / sample_rate);
-                        plot_ui.set_plot_bounds_y(-1.0..=1.0);
-                        plot_ui.line(Line::new("Signal", points));
-                    });
+                    .x_axis_label("Time [s]");
+
+                if quadrature.is_some() {
+                    plot = plot.legend(Legend::default());
+                }
+
+                plot.show(ui, |plot_ui| {
+                    plot_ui.set_plot_bounds_x(0.0..=PLOT_SAMPLES as f64 / sample_rate);
+                    plot_ui.set_plot_bounds_y(-1.0..=1.0);
+
+                    match quadrature {
+                        Some(q) => {
+                            plot_ui.line(Line::new("I", points));
+                            plot_ui.line(Line::new("Q", q));
+                        }
+                        None => {
+                            plot_ui.line(Line::new("Signal", points));
+                        }
+                    }
+                });
             }
             Node::FftPlot(data) => {
                 let sample_rate = data
                     .as_ref()
                     .map_or(48000.0, |data| f64::from(data.plot.sample_rate));
+
+                let min_frequency = match data.as_ref().map(|data| data.plot.signal_type) {
+                    Some(SignalType::Complex) => -sample_rate / 2.0,
+                    _ => 0.0,
+                };
 
                 let frequency_step = sample_rate / PLOT_SAMPLES as f64;
 
@@ -259,11 +353,23 @@ impl SnarlViewer<Node> for GraphViewer {
                     Some(data) => {
                         ui.ctx().request_repaint_after(Duration::from_millis(16));
 
-                        data.spectrum
-                            .process(data.plot.reader.read())
-                            .enumerate()
-                            .map(|(i, amplitude)| [i as f64 * frequency_step, f64::from(amplitude)])
-                            .collect()
+                        let samples = data.plot.reader.read();
+
+                        let point = |(i, amplitude)| {
+                            [
+                                min_frequency + i as f64 * frequency_step,
+                                f64::from(amplitude),
+                            ]
+                        };
+
+                        match &mut data.spectrum {
+                            PlotSpectrum::Real(spectrum) => {
+                                spectrum.process(samples).enumerate().map(point).collect()
+                            }
+                            PlotSpectrum::Complex(spectrum) => {
+                                spectrum.process(samples).enumerate().map(point).collect()
+                            }
+                        }
                     }
                     None => PlotPoints::default(),
                 };
@@ -273,9 +379,35 @@ impl SnarlViewer<Node> for GraphViewer {
                     .height(150.0)
                     .x_axis_label("Frequency [Hz]")
                     .show(ui, |plot_ui| {
-                        plot_ui.set_plot_bounds_x(0.0..=sample_rate / 2.0);
+                        plot_ui.set_plot_bounds_x(min_frequency..=sample_rate / 2.0);
                         plot_ui.set_plot_bounds_y(0.0..=1.0);
                         plot_ui.line(Line::new("Spectrum", points));
+                    });
+            }
+            Node::IqPlot(data) => {
+                let points = match data {
+                    Some(data) => {
+                        ui.ctx().request_repaint_after(Duration::from_millis(16));
+
+                        data.reader
+                            .read()
+                            .chunks_exact(2)
+                            .map(|sample| [f64::from(sample[0]), f64::from(sample[1])])
+                            .collect()
+                    }
+                    None => PlotPoints::default(),
+                };
+
+                Plot::new(("iq_plot", node))
+                    .width(300.0)
+                    .height(300.0)
+                    .data_aspect(1.0)
+                    .x_axis_label("I")
+                    .y_axis_label("Q")
+                    .show(ui, |plot_ui| {
+                        plot_ui.set_plot_bounds_x(-1.0..=1.0);
+                        plot_ui.set_plot_bounds_y(-1.0..=1.0);
+                        plot_ui.points(Points::new("IQ", points).radius(2.0));
                     });
             }
         }
@@ -290,6 +422,7 @@ impl SnarlViewer<Node> for GraphViewer {
             snarl.insert_node(
                 pos,
                 Node::Generator {
+                    signal_type: SignalType::Real,
                     params: Arc::new(GeneratorParams::new(1.0, 1000.0, 0.0, PLOT_SAMPLES)),
                     loop_enabled: true,
                 },
@@ -305,6 +438,16 @@ impl SnarlViewer<Node> for GraphViewer {
                     loop_enabled: true,
                 },
             );
+            ui.close();
+        }
+
+        if ui.button("Real To Complex").clicked() {
+            snarl.insert_node(pos, Node::RealToComplex);
+            ui.close();
+        }
+
+        if ui.button("Complex To Real").clicked() {
+            snarl.insert_node(pos, Node::ComplexToReal);
             ui.close();
         }
 
@@ -347,6 +490,11 @@ impl SnarlViewer<Node> for GraphViewer {
             snarl.insert_node(pos, Node::FftPlot(None));
             ui.close();
         }
+
+        if ui.button("IQ Plot").clicked() {
+            snarl.insert_node(pos, Node::IqPlot(None));
+            ui.close();
+        }
     }
 
     fn connect(&mut self, from: &OutPin, to: &InPin, snarl: &mut Snarl<Node>) {
@@ -386,20 +534,28 @@ impl GhostAnalyzer {
             sink,
         } = graph_compiler::compile(&self.graph);
 
-        for (id, reader) in plot_readers {
+        for (id, reader, signal_type) in plot_readers {
             let data = PlotData {
                 reader,
                 sample_rate,
+                signal_type,
             };
 
             match &mut self.graph[id] {
-                Node::TimePlot(plot_data) => {
+                Node::TimePlot(plot_data) | Node::IqPlot(plot_data) => {
                     *plot_data = Some(data);
                 }
                 Node::FftPlot(plot_data) => {
+                    let spectrum = match data.signal_type {
+                        SignalType::Real => PlotSpectrum::Real(dsp::Spectrum::new(PLOT_SAMPLES)),
+                        SignalType::Complex => {
+                            PlotSpectrum::Complex(dsp::ComplexSpectrum::new(PLOT_SAMPLES))
+                        }
+                    };
+
                     *plot_data = Some(FftPlotData {
                         plot: data,
-                        spectrum: dsp::Spectrum::new(PLOT_SAMPLES),
+                        spectrum,
                     });
                 }
                 _ => unreachable!(),
@@ -442,7 +598,7 @@ impl GhostAnalyzer {
 
         for node in self.graph.nodes_mut() {
             match node {
-                Node::TimePlot(data) => *data = None,
+                Node::TimePlot(data) | Node::IqPlot(data) => *data = None,
                 Node::FftPlot(data) => *data = None,
                 _ => {}
             }
