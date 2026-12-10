@@ -55,7 +55,6 @@ impl GeneratorParams {
 }
 
 pub struct Generator {
-    pub sample_rate: u32,
     pub format: SignalFormat,
     params: Arc<GeneratorParams>,
     phase: f32,
@@ -64,16 +63,10 @@ pub struct Generator {
 }
 
 impl Generator {
-    pub fn new(
-        sample_rate: u32,
-        format: SignalFormat,
-        params: Arc<GeneratorParams>,
-        loop_enabled: bool,
-    ) -> Self {
+    pub fn new(format: SignalFormat, params: Arc<GeneratorParams>, loop_enabled: bool) -> Self {
         let realtime_frame_count = (!loop_enabled).then(|| params.number_of_samples());
 
         Self {
-            sample_rate,
             format,
             params,
             phase: 0.0,
@@ -87,7 +80,7 @@ impl Generator {
         let frequency = self.params.frequency();
         let phase = self.params.phase();
 
-        let step = TAU * frequency / self.sample_rate as f32;
+        let step = TAU * frequency / self.format.sample_rate.as_f32();
 
         let frame_width = self.format.frame_width();
         let frames = output.len() / frame_width;
@@ -129,7 +122,7 @@ impl Generator {
         let frequency = self.params.frequency() as f64;
         let phase = self.params.phase() as f64;
 
-        let step = std::f64::consts::TAU * frequency / self.sample_rate as f64;
+        let step = std::f64::consts::TAU * frequency / self.format.sample_rate.as_f64();
 
         let frame_width = self.format.frame_width();
         let frames = output.len() / frame_width;

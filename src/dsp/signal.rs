@@ -1,3 +1,32 @@
+use num_rational::Ratio;
+use num_traits::ToPrimitive;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SampleRate(Ratio<u64>);
+
+impl SampleRate {
+    pub fn new(numerator: u64, denominator: u64) -> Self {
+        Self(Ratio::new(numerator, denominator))
+    }
+
+    pub fn from_hz(hz: u64) -> Self {
+        Self(Ratio::from_integer(hz))
+    }
+
+    pub fn as_u32(self) -> u32 {
+        assert!(self.0.is_integer());
+        u32::try_from(*self.0.numer()).unwrap()
+    }
+
+    pub fn as_f32(self) -> f32 {
+        self.0.to_f32().unwrap()
+    }
+
+    pub fn as_f64(self) -> f64 {
+        self.0.to_f64().unwrap()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignalType {
     Real,
@@ -6,6 +35,7 @@ pub enum SignalType {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignalFormat {
+    pub sample_rate: SampleRate,
     pub signal_type: SignalType,
     pub channels: u16,
 }
@@ -18,4 +48,9 @@ impl SignalFormat {
                 SignalType::Complex => 2,
             }
     }
+}
+
+pub fn convert_frames_ceil(frames: usize, source: SampleRate, target: SampleRate) -> usize {
+    let count = Ratio::from_integer(frames as u64) * (target.0 / source.0);
+    usize::try_from(count.ceil().to_integer()).unwrap()
 }

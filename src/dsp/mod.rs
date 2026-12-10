@@ -21,5 +21,5 @@ pub use generator::{Generator, GeneratorParams};
 pub use graph::{RuntimeGraph, RuntimeNode, RuntimeOperation};
 pub use null_sink::NullSink;
 pub use plot_tap::{PLOT_SAMPLES, PlotReader, PlotTap};
-pub use signal::{SignalFormat, SignalType};
+pub use signal::{SampleRate, SignalFormat, SignalType};
 pub use spectrum::{ComplexSpectrum, Spectrum};
