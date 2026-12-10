@@ -19,17 +19,12 @@ enum FileWriter {
 }
 
 impl FileSink {
-    pub fn new(
-        path: &str,
-        sample_rate: u32,
-        format: SignalFormat,
-        consumer: Consumer<f32>,
-    ) -> Self {
+    pub fn new(path: &str, format: SignalFormat, consumer: Consumer<f32>) -> Self {
         let writer = match format.signal_type {
             SignalType::Real => {
                 let spec = WavSpec {
                     channels: format.channels,
-                    sample_rate,
+                    sample_rate: format.sample_rate.as_u32(),
                     bits_per_sample: 32,
                     sample_format: SampleFormat::Float,
                 };

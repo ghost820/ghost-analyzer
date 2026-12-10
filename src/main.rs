@@ -13,21 +13,31 @@ use egui_plot::{Legend, Line, Plot, PlotPoints, Points};
 use egui_snarl::ui::{PinInfo, SnarlPin, SnarlStyle, SnarlViewer, SnarlWidget};
 use egui_snarl::{InPin, NodeId, OutPin, Snarl};
 
-use dsp::{FileSinkThread, GeneratorParams, PLOT_SAMPLES, PlotReader, RuntimeGraph, SignalType};
+use dsp::{
+    FileSinkThread, GeneratorParams, PLOT_SAMPLES, PlotReader, RuntimeGraph, SampleRate, SignalType,
+};
 use graph_compiler::{CompiledGraph, OutputSink};
 
 enum Node {
     Generator {
+        sample_rate: u32,
         signal_type: SignalType,
         params: Arc<GeneratorParams>,
         loop_enabled: bool,
     },
     FileSource {
         path: String,
+        sample_rate: u32,
         loop_enabled: bool,
     },
     RealToComplex,
     ComplexToReal,
+    Keep1InN {
+        factor: usize,
+    },
+    Repeat {
+        factor: usize,
+    },
     Sum,
     Gain(dsp::Gain),
     FileSink {
@@ -42,7 +52,7 @@ enum Node {
 
 struct PlotData {
     reader: PlotReader,
-    sample_rate: u32,
+    sample_rate: SampleRate,
     signal_type: SignalType,
 }
 
@@ -69,6 +79,8 @@ impl SnarlViewer<Node> for GraphViewer {
             Node::FileSource { .. } => "File Source".into(),
             Node::RealToComplex => "Real To Complex".into(),
             Node::ComplexToReal => "Complex To Real".into(),
+            Node::Keep1InN { .. } => "Keep 1 In N".into(),
+            Node::Repeat { .. } => "Repeat".into(),
             Node::Sum => "Sum".into(),
             Node::Gain(_) => "Gain".into(),
             Node::FileSink { .. } => "File Sink".into(),
@@ -85,6 +97,8 @@ impl SnarlViewer<Node> for GraphViewer {
             Node::Generator { .. } | Node::FileSource { .. } => 0,
             Node::RealToComplex | Node::Sum => 2,
             Node::ComplexToReal
+            | Node::Keep1InN { .. }
+            | Node::Repeat { .. }
             | Node::Gain(_)
             | Node::FileSink { .. }
             | Node::NullSink
@@ -98,7 +112,7 @@ impl SnarlViewer<Node> for GraphViewer {
     fn outputs(&mut self, node: &Node) -> usize {
         match node {
             Node::Generator { .. } | Node::FileSource { .. } | Node::Gain(_) => 1,
-            Node::RealToComplex | Node::Sum => 1,
+            Node::RealToComplex | Node::Keep1InN { .. } | Node::Repeat { .. } | Node::Sum => 1,
             Node::ComplexToReal => 2,
             Node::FileSink { .. }
             | Node::NullSink
@@ -168,6 +182,7 @@ impl SnarlViewer<Node> for GraphViewer {
     ) {
         match &mut snarl[node] {
             Node::Generator {
+                sample_rate,
                 signal_type,
                 params,
                 loop_enabled,
@@ -184,6 +199,14 @@ impl SnarlViewer<Node> for GraphViewer {
                                 ui.selectable_value(signal_type, SignalType::Complex, "Complex");
                             });
                     });
+
+                    ui.add_enabled(
+                        !self.running,
+                        DragValue::new(sample_rate)
+                            .range(1..=u32::MAX)
+                            .prefix("Sample rate: ")
+                            .suffix(" Hz"),
+                    );
 
                     let mut amplitude = params.amplitude();
                     let mut frequency = params.frequency();
@@ -249,15 +272,35 @@ impl SnarlViewer<Node> for GraphViewer {
                     }
                 });
             }
-            Node::FileSource { path, loop_enabled } => {
+            Node::FileSource {
+                path,
+                sample_rate,
+                loop_enabled,
+            } => {
                 ui.label("Path:");
                 ui.add(TextEdit::singleline(path).min_size(vec2(300.0, 0.0)));
+
+                ui.add_enabled(
+                    !self.running,
+                    DragValue::new(sample_rate)
+                        .range(1..=u32::MAX)
+                        .prefix("Sample rate: ")
+                        .suffix(" Hz"),
+                );
 
                 if !self.analytical {
                     ui.add_enabled(!self.running, Checkbox::new(loop_enabled, "Loop"));
                 }
             }
             Node::RealToComplex | Node::ComplexToReal | Node::Sum => {}
+            Node::Keep1InN { factor } | Node::Repeat { factor } => {
+                ui.add_enabled(
+                    !self.running,
+                    DragValue::new(factor)
+                        .range(1..=usize::MAX)
+                        .prefix("Factor: "),
+                );
+            }
             Node::Gain(dsp) => {
                 let mut value = dsp.gain();
 
@@ -277,7 +320,7 @@ impl SnarlViewer<Node> for GraphViewer {
             Node::TimePlot(data) => {
                 let sample_rate = data
                     .as_ref()
-                    .map_or(48000.0, |data| f64::from(data.sample_rate));
+                    .map_or(48000.0, |data| data.sample_rate.as_f64());
 
                 let (points, quadrature) = match data {
                     Some(data) => {
@@ -340,7 +383,7 @@ impl SnarlViewer<Node> for GraphViewer {
             Node::FftPlot(data) => {
                 let sample_rate = data
                     .as_ref()
-                    .map_or(48000.0, |data| f64::from(data.plot.sample_rate));
+                    .map_or(48000.0, |data| data.plot.sample_rate.as_f64());
 
                 let min_frequency = match data.as_ref().map(|data| data.plot.signal_type) {
                     Some(SignalType::Complex) => -sample_rate / 2.0,
@@ -422,6 +465,7 @@ impl SnarlViewer<Node> for GraphViewer {
             snarl.insert_node(
                 pos,
                 Node::Generator {
+                    sample_rate: 48000,
                     signal_type: SignalType::Real,
                     params: Arc::new(GeneratorParams::new(1.0, 1000.0, 0.0, PLOT_SAMPLES)),
                     loop_enabled: true,
@@ -435,6 +479,7 @@ impl SnarlViewer<Node> for GraphViewer {
                 pos,
                 Node::FileSource {
                     path: String::new(),
+                    sample_rate: 48000,
                     loop_enabled: true,
                 },
             );
@@ -448,6 +493,16 @@ impl SnarlViewer<Node> for GraphViewer {
 
         if ui.button("Complex To Real").clicked() {
             snarl.insert_node(pos, Node::ComplexToReal);
+            ui.close();
+        }
+
+        if ui.button("Keep 1 In N").clicked() {
+            snarl.insert_node(pos, Node::Keep1InN { factor: 1 });
+            ui.close();
+        }
+
+        if ui.button("Repeat").clicked() {
+            snarl.insert_node(pos, Node::Repeat { factor: 1 });
             ui.close();
         }
 
@@ -515,6 +570,7 @@ enum Execution {
     Analytical {
         runtime: RuntimeGraph,
         frame: usize,
+        rate: SampleRate,
     },
 }
 
@@ -527,18 +583,17 @@ impl GhostAnalyzer {
     fn start(&mut self) {
         let CompiledGraph {
             mut runtime,
-            sample_rate,
-            channels,
+            output_format,
             file_writers,
             plot_readers,
             sink,
         } = graph_compiler::compile(&self.graph);
 
-        for (id, reader, signal_type) in plot_readers {
+        for (id, reader, format) in plot_readers {
             let data = PlotData {
                 reader,
-                sample_rate,
-                signal_type,
+                sample_rate: format.sample_rate,
+                signal_type: format.signal_type,
             };
 
             match &mut self.graph[id] {
@@ -575,20 +630,31 @@ impl GhostAnalyzer {
                 }
             }
             Some(OutputSink::Audio) => {
+                let format = output_format.unwrap();
                 let file_thread = FileSinkThread::start(file_writers);
 
                 Execution::Audio {
-                    sink: dsp::AudioSink::start(sample_rate, channels, move |output| {
-                        runtime.process(output);
-                        runtime.is_finished()
-                    }),
+                    sink: dsp::AudioSink::start(
+                        format.sample_rate.as_u32(),
+                        format.channels,
+                        move |output| {
+                            runtime.process(output);
+                            runtime.is_finished()
+                        },
+                    ),
                     _file_thread: file_thread,
                 }
             }
             None => {
-                runtime.process_window(0);
+                let rate = runtime.analytical_sample_rate();
 
-                Execution::Analytical { runtime, frame: 0 }
+                runtime.process_window(0, rate);
+
+                Execution::Analytical {
+                    runtime,
+                    frame: 0,
+                    rate,
+                }
             }
         });
     }
@@ -625,6 +691,12 @@ impl App for GhostAnalyzer {
         CentralPanel::default()
             .frame(Frame::central_panel(ui.style()).fill(Color32::from_rgb(9, 12, 18)))
             .show(ui, |ui| {
+                let mut style = SnarlStyle::new();
+                style.bg_frame = Some(Frame::NONE);
+
+                let widget = SnarlWidget::new().id_salt("graph").style(style);
+                let selected_nodes = widget.get_selected_nodes(ui);
+
                 ui.horizontal(|ui| {
                     let running = self.execution.is_some();
 
@@ -636,33 +708,51 @@ impl App for GhostAnalyzer {
                         self.stop();
                     }
 
-                    if let Some(Execution::Analytical { runtime, frame }) = &mut self.execution {
-                        let max = runtime.max_window_start();
+                    if let Some(Execution::Analytical {
+                        runtime,
+                        frame,
+                        rate: position_rate,
+                    }) = &mut self.execution
+                    {
+                        let selected_rate =
+                            selected_nodes
+                                .iter()
+                                .find_map(|&node| match &self.graph[node] {
+                                    Node::TimePlot(Some(data)) | Node::IqPlot(Some(data)) => {
+                                        Some(data.sample_rate)
+                                    }
+                                    Node::FftPlot(Some(data)) => Some(data.plot.sample_rate),
+                                    _ => None,
+                                });
+
+                        let rate = selected_rate.unwrap_or(*position_rate);
+                        let max = runtime.max_window_start(rate);
+                        let mut slider_frame =
+                            dsp::convert_frames_floor(*frame, *position_rate, rate);
 
                         ui.scope(|ui| {
                             ui.spacing_mut().slider_width = 400.0;
 
                             if ui
-                                .add(
-                                    Slider::new(frame, 0..=max)
+                                .add_enabled(
+                                    selected_rate.is_some(),
+                                    Slider::new(&mut slider_frame, 0..=max)
                                         .step_by(1.0)
                                         .drag_value_speed(1.0)
                                         .text("Frame"),
                                 )
                                 .changed()
                             {
-                                runtime.process_window(*frame);
+                                *frame = slider_frame;
+                                *position_rate = rate;
+
+                                runtime.process_window(*frame, *position_rate);
                             }
                         });
                     }
                 });
 
                 ui.separator();
-
-                let mut style = SnarlStyle::new();
-                style.bg_frame = Some(Frame::NONE);
-
-                let widget = SnarlWidget::new().id_salt("graph").style(style);
 
                 let analytical = match &self.execution {
                     Some(Execution::Analytical { .. }) => true,
@@ -682,11 +772,15 @@ impl App for GhostAnalyzer {
                 widget.show(&mut self.graph, &mut viewer, ui);
 
                 if viewer.params_changed
-                    && let Some(Execution::Analytical { runtime, frame }) = &mut self.execution
+                    && let Some(Execution::Analytical {
+                        runtime,
+                        frame,
+                        rate,
+                    }) = &mut self.execution
                 {
-                    *frame = (*frame).min(runtime.max_window_start());
+                    *frame = (*frame).min(runtime.max_window_start(*rate));
 
-                    runtime.process_window(*frame);
+                    runtime.process_window(*frame, *rate);
 
                     ui.ctx().request_repaint();
                 }
