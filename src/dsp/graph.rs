@@ -32,6 +32,7 @@ pub struct RuntimeGraph {
     nodes: Vec<RuntimeNode>,
     buffers: Vec<f32>,
     buffer_layouts: Vec<BufferLayout>,
+    input_to_buffer: Vec<usize>,
     file_taps: Vec<(usize, FileTap)>,
     plot_taps: Vec<(usize, PlotTap)>,
     output_node: Option<usize>,
@@ -42,6 +43,7 @@ impl RuntimeGraph {
     pub fn new(
         nodes: Vec<RuntimeNode>,
         buffer_formats: &[SignalFormat],
+        input_to_buffer: Vec<usize>,
         output_node: Option<usize>,
     ) -> Self {
         let mut buffer_layouts = Vec::with_capacity(buffer_formats.len());
@@ -79,6 +81,7 @@ impl RuntimeGraph {
             nodes,
             buffers,
             buffer_layouts,
+            input_to_buffer,
             file_taps,
             plot_taps,
             output_node,
@@ -164,8 +167,8 @@ impl RuntimeGraph {
                     }
                 }
                 RuntimeOperation::RealToComplex { i, q } => {
-                    let i = self.buffer_layouts[*i].offset;
-                    let q = self.buffer_layouts[*q].offset;
+                    let i = self.buffer_layouts[self.input_to_buffer[*i]].offset;
+                    let q = self.buffer_layouts[self.input_to_buffer[*q]].offset;
 
                     conversion::real_to_complex(
                         &previous[i..i + frames],
@@ -174,7 +177,7 @@ impl RuntimeGraph {
                     );
                 }
                 RuntimeOperation::ComplexToReal { input } => {
-                    let input_offset = self.buffer_layouts[*input].offset;
+                    let input_offset = self.buffer_layouts[self.input_to_buffer[*input]].offset;
                     let q_offset = self.buffer_layouts[node.first_output + 1].offset;
 
                     let (i, q) = current.split_at_mut(q_offset - offset);
@@ -186,13 +189,13 @@ impl RuntimeGraph {
                     );
                 }
                 RuntimeOperation::Sum { a, b } => {
-                    let a = self.buffer_layouts[*a].offset;
-                    let b = self.buffer_layouts[*b].offset;
+                    let a = self.buffer_layouts[self.input_to_buffer[*a]].offset;
+                    let b = self.buffer_layouts[self.input_to_buffer[*b]].offset;
 
                     sum::process(&previous[a..a + len], &previous[b..b + len], target);
                 }
                 RuntimeOperation::Gain { input, gain } => {
-                    let offset = self.buffer_layouts[*input].offset;
+                    let offset = self.buffer_layouts[self.input_to_buffer[*input]].offset;
                     gain.process(&previous[offset..offset + len], target);
                 }
             }

@@ -6,15 +6,14 @@ use hound::WavReader;
 use crate::Node;
 use crate::dsp::{
     self, FileSink, FileTap, PlotReader, PlotTap, RuntimeGraph, RuntimeNode, RuntimeOperation,
-    SignalFormat, SignalType,
+    SampleRate, SignalFormat, SignalType,
 };
 
 pub struct CompiledGraph {
     pub runtime: RuntimeGraph,
-    pub sample_rate: u32,
-    pub channels: u16,
+    pub output_format: Option<SignalFormat>,
     pub file_writers: Vec<FileSink>,
-    pub plot_readers: Vec<(NodeId, PlotReader, SignalType)>,
+    pub plot_readers: Vec<(NodeId, PlotReader, SignalFormat)>,
     pub sink: Option<OutputSink>,
 }
 
@@ -63,37 +62,41 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
         }
     }
 
-    let (sample_rate, channels) = order
+    let channels = order
         .iter()
         .find_map(|&node| match &graph[node] {
             Node::FileSource { path, .. } if path.ends_with(".wav") => {
-                let spec = WavReader::open(path).unwrap().spec();
-                Some((spec.sample_rate, spec.channels))
+                Some(WavReader::open(path).unwrap().spec().channels)
             }
             _ => None,
         })
-        .unwrap_or((48000, 1));
+        .unwrap_or(1);
 
     let mut nodes = Vec::with_capacity(order.len());
     let mut indices = HashMap::new();
-    let mut buffer_formats = Vec::new();
+    let mut buffer_formats: Vec<SignalFormat> = Vec::new();
+    let mut input_to_buffer = Vec::new();
 
     for node in order {
-        let operation = compile_node(graph, node, &indices, sample_rate, channels);
+        let operation = compile_node(graph, node, &indices, &mut input_to_buffer, channels);
+
+        let input_format = |input: usize| buffer_formats[input_to_buffer[input]];
 
         let format = match &operation {
             RuntimeOperation::Generator(generator) => generator.format,
             RuntimeOperation::FileSource(source) => source.format,
-            RuntimeOperation::RealToComplex { .. } => SignalFormat {
+            RuntimeOperation::RealToComplex { i, .. } => SignalFormat {
+                sample_rate: input_format(*i).sample_rate,
                 signal_type: SignalType::Complex,
                 channels: 1,
             },
-            RuntimeOperation::ComplexToReal { .. } => SignalFormat {
+            RuntimeOperation::ComplexToReal { input } => SignalFormat {
+                sample_rate: input_format(*input).sample_rate,
                 signal_type: SignalType::Real,
                 channels: 1,
             },
-            RuntimeOperation::Gain { input, .. } => buffer_formats[*input],
-            RuntimeOperation::Sum { a, .. } => buffer_formats[*a],
+            RuntimeOperation::Gain { input, .. } => input_format(*input),
+            RuntimeOperation::Sum { a, .. } => input_format(*a),
         };
 
         let first_output = buffer_formats.len();
@@ -116,17 +119,17 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
 
     let output_idx = output.map(|id| indices[&id]);
 
-    let mut runtime = RuntimeGraph::new(nodes, &buffer_formats, output_idx);
+    let mut runtime = RuntimeGraph::new(nodes, &buffer_formats, input_to_buffer, output_idx);
 
     let mut file_writers = Vec::new();
 
     for (input, path) in file_inputs {
         let index = indices[&input];
         let format = buffer_formats[index];
-        let capacity = sample_rate as usize * format.frame_width();
+        let capacity = format.sample_rate.as_f64().ceil() as usize * format.frame_width();
 
         let (tap, consumer) = FileTap::new(capacity);
-        let writer = FileSink::new(path, sample_rate, format, consumer);
+        let writer = FileSink::new(path, format, consumer);
 
         runtime.add_file_tap(index, tap);
         file_writers.push(writer);
@@ -141,17 +144,12 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
         let (tap, reader) = PlotTap::new(format);
 
         runtime.add_plot_tap(index, tap);
-        plot_readers.push((id, reader, format.signal_type));
+        plot_readers.push((id, reader, format));
     }
-
-    let channels = output_idx
-        .map(|index| buffer_formats[index].channels)
-        .unwrap_or(channels);
 
     CompiledGraph {
         runtime,
-        sample_rate,
-        channels,
+        output_format: output_idx.map(|index| buffer_formats[index]),
         file_writers,
         plot_readers,
         sink: sink.map(|(_, sink)| sink),
@@ -162,17 +160,27 @@ fn compile_node(
     graph: &Snarl<Node>,
     node: NodeId,
     indices: &HashMap<OutPinId, usize>,
-    sample_rate: u32,
+    input_to_buffer: &mut Vec<usize>,
     channels: u16,
 ) -> RuntimeOperation {
+    let mut input = |port| {
+        let buffer = indices[&input_source(graph, node, port)];
+        let index = input_to_buffer.len();
+
+        input_to_buffer.push(buffer);
+
+        index
+    };
+
     match &graph[node] {
         Node::Generator {
+            sample_rate,
             signal_type,
             params,
             loop_enabled,
         } => RuntimeOperation::Generator(dsp::Generator::new(
-            sample_rate,
             SignalFormat {
+                sample_rate: SampleRate::from_hz((*sample_rate).into()),
                 signal_type: *signal_type,
                 channels: match signal_type {
                     SignalType::Real => channels,
@@ -182,22 +190,26 @@ fn compile_node(
             params.clone(),
             *loop_enabled,
         )),
-        Node::FileSource { path, loop_enabled } => {
-            RuntimeOperation::FileSource(dsp::FileSource::new(path, sample_rate, *loop_enabled))
-        }
+        Node::FileSource {
+            path,
+            sample_rate,
+            loop_enabled,
+        } => RuntimeOperation::FileSource(dsp::FileSource::new(
+            path,
+            SampleRate::from_hz((*sample_rate).into()),
+            *loop_enabled,
+        )),
         Node::RealToComplex => RuntimeOperation::RealToComplex {
-            i: indices[&input_source(graph, node, 0)],
-            q: indices[&input_source(graph, node, 1)],
+            i: input(0),
+            q: input(1),
         },
-        Node::ComplexToReal => RuntimeOperation::ComplexToReal {
-            input: indices[&input_source(graph, node, 0)],
-        },
+        Node::ComplexToReal => RuntimeOperation::ComplexToReal { input: input(0) },
         Node::Sum => RuntimeOperation::Sum {
-            a: indices[&input_source(graph, node, 0)],
-            b: indices[&input_source(graph, node, 1)],
+            a: input(0),
+            b: input(1),
         },
         Node::Gain(dsp) => RuntimeOperation::Gain {
-            input: indices[&input_source(graph, node, 0)],
+            input: input(0),
             gain: dsp.clone(),
         },
         Node::FileSink { .. }

@@ -2,10 +2,9 @@ use std::fs;
 
 use hound::{SampleFormat, WavReader};
 
-use super::signal::{SignalFormat, SignalType};
+use super::signal::{SampleRate, SignalFormat, SignalType};
 
 pub struct FileSource {
-    pub sample_rate: u32,
     pub format: SignalFormat,
     samples: Vec<f32>,
     position: usize,
@@ -13,8 +12,8 @@ pub struct FileSource {
 }
 
 impl FileSource {
-    pub fn new(path: &str, sample_rate: u32, loop_enabled: bool) -> Self {
-        let (sample_rate, format, samples) = if path.ends_with(".c32") {
+    pub fn new(path: &str, sample_rate: SampleRate, loop_enabled: bool) -> Self {
+        let (format, samples) = if path.ends_with(".c32") {
             let bytes = fs::read(path).unwrap();
 
             let samples = bytes
@@ -23,11 +22,12 @@ impl FileSource {
                 .collect();
 
             let format = SignalFormat {
+                sample_rate,
                 signal_type: SignalType::Complex,
                 channels: 1,
             };
 
-            (sample_rate, format, samples)
+            (format, samples)
         } else {
             let mut reader = WavReader::open(path).unwrap();
             let spec = reader.spec();
@@ -45,15 +45,15 @@ impl FileSource {
             };
 
             let format = SignalFormat {
+                sample_rate: SampleRate::from_hz(spec.sample_rate.into()),
                 signal_type: SignalType::Real,
                 channels: spec.channels,
             };
 
-            (spec.sample_rate, format, samples)
+            (format, samples)
         };
 
         Self {
-            sample_rate,
             format,
             samples,
             position: 0,
