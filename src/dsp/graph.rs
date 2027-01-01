@@ -1,8 +1,11 @@
 use std::ops::Range;
 
+use num_rational::Ratio;
+
 use super::conversion;
 use super::file_source::FileSource;
 use super::file_tap::FileTap;
+use super::filter::LowPassFilter;
 use super::gain::Gain;
 use super::generator::Generator;
 use super::keep_1_in_n;
@@ -27,6 +30,22 @@ pub enum RuntimeOperation {
     Repeat { input: usize, factor: usize },
     Sum { a: usize, b: usize },
     Gain { input: usize, gain: Gain },
+    LowPassFilter { input: usize, filter: LowPassFilter },
+}
+
+impl RuntimeOperation {
+    fn requires_history(&self) -> bool {
+        matches!(self, Self::LowPassFilter { .. })
+    }
+
+    fn seek_frame(&mut self, frame: usize) {
+        match self {
+            Self::Generator(generator) => generator.seek_frame(frame),
+            Self::FileSource(source) => source.seek_frame(frame),
+            Self::LowPassFilter { filter, .. } => filter.reset_state(),
+            _ => {}
+        }
+    }
 }
 
 struct BufferLayout {
@@ -191,14 +210,34 @@ impl RuntimeGraph {
     }
 
     pub fn process_window(&mut self, frame: usize, rate: SampleRate) {
-        self.seek_frame(frame, rate);
+        let requires_history = self
+            .nodes
+            .iter()
+            .any(|node| node.operation.requires_history());
+
+        let seek = if requires_history { 0 } else { frame };
+
+        self.seek_frame(seek, rate);
+
+        let analytical_rate = self.analytical_sample_rate();
+
+        let start = Ratio::from_integer((frame - seek) as u64) / rate.as_ratio();
+        let duration = Ratio::from_integer(PLOT_SAMPLES as u64) / analytical_rate.as_ratio();
+        let end = start + duration;
 
         for index in 0..self.plot_taps.len() {
-            self.request_frames_until(
-                self.plot_taps[index].0,
-                PLOT_SAMPLES,
-                self.analytical_sample_rate(),
-            );
+            let input = self.plot_taps[index].0;
+            let buffer = self.input_to_buffer[input];
+            let tap_rate = self.buffer_layouts[buffer].sample_rate;
+
+            let skip = signal::convert_frames_floor(frame, rate, tap_rate)
+                - self.buffer_start_positions[buffer];
+
+            let frames = usize::try_from((end * tap_rate.as_ratio()).ceil().to_integer()).unwrap();
+
+            self.plot_taps[index].1.capture_window(skip);
+
+            self.request_frames(input, frames);
         }
 
         self.run_scheduler(false);
@@ -239,15 +278,7 @@ impl RuntimeGraph {
             for index in 0..self.plot_taps.len() {
                 let input = self.plot_taps[index].0;
 
-                while let Some((frames, mut range)) = self.plan_tap(input) {
-                    if self.sink_input.is_none() {
-                        let remaining = PLOT_SAMPLES.saturating_sub(self.reader_positions[input]);
-                        let count = frames.min(remaining);
-                        let layout = &self.buffer_layouts[self.input_to_buffer[input]];
-
-                        range.end = range.start + count * layout.frame_width;
-                    }
-
+                while let Some((frames, range)) = self.plan_tap(input) {
                     self.plot_taps[index].1.process(&self.buffers[range]);
                     self.reader_positions[input] += frames;
                     progressed = true;
@@ -389,6 +420,14 @@ impl RuntimeGraph {
 
                 self.reader_positions[*input] += input_frames;
             }
+            RuntimeOperation::LowPassFilter { input, filter } => {
+                let offset = self.buffer_layouts[self.input_to_buffer[*input]]
+                    .offset_at(self.reader_positions[*input]);
+
+                filter.process(&previous[offset..offset + input_len], target);
+
+                self.reader_positions[*input] += input_frames;
+            }
         }
 
         self.writer_positions[node.first_output] += output_frames;
@@ -436,7 +475,8 @@ impl RuntimeGraph {
             RuntimeOperation::Sum { a, b } => output_frames
                 .min(self.contiguous_readable_frames(*a))
                 .min(self.contiguous_readable_frames(*b)),
-            RuntimeOperation::Gain { input, .. } => {
+            RuntimeOperation::Gain { input, .. }
+            | RuntimeOperation::LowPassFilter { input, .. } => {
                 output_frames.min(self.contiguous_readable_frames(*input))
             }
         };
@@ -477,11 +517,7 @@ impl RuntimeGraph {
         for node in &mut self.nodes {
             let position = self.buffer_start_positions[node.first_output];
 
-            match &mut node.operation {
-                RuntimeOperation::Generator(generator) => generator.seek_frame(position),
-                RuntimeOperation::FileSource(source) => source.seek_frame(position),
-                _ => {}
-            }
+            node.operation.seek_frame(position);
         }
     }
 
@@ -573,7 +609,8 @@ impl RuntimeGraph {
                     self.request_frames(a, frames);
                     self.request_frames(b, frames);
                 }
-                RuntimeOperation::Gain { input, .. } => {
+                RuntimeOperation::Gain { input, .. }
+                | RuntimeOperation::LowPassFilter { input, .. } => {
                     self.request_frames(input, frames);
                 }
             }

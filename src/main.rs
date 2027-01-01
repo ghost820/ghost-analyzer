@@ -14,7 +14,8 @@ use egui_snarl::ui::{PinInfo, SnarlPin, SnarlStyle, SnarlViewer, SnarlWidget};
 use egui_snarl::{InPin, NodeId, OutPin, Snarl};
 
 use dsp::{
-    FileSinkThread, GeneratorParams, PLOT_SAMPLES, PlotReader, RuntimeGraph, SampleRate, SignalType,
+    FileSinkThread, GeneratorParams, LowPassFilterParams, PLOT_SAMPLES, PlotReader, RuntimeGraph,
+    SampleRate, SignalType, Waveform,
 };
 use graph_compiler::{CompiledGraph, OutputSink};
 
@@ -40,13 +41,14 @@ enum Node {
     },
     Sum,
     Gain(dsp::Gain),
+    LowPassFilter(Arc<LowPassFilterParams>),
     FileSink {
         path: String,
     },
     NullSink,
     AudioSink,
     TimePlot(Option<PlotData>),
-    FftPlot(Option<FftPlotData>),
+    FftPlot(FftPlot),
     IqPlot(Option<PlotData>),
 }
 
@@ -56,9 +58,21 @@ struct PlotData {
     signal_type: SignalType,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SpectrumMode {
+    Amplitude,
+    Magnitude,
+    MagnitudeDb,
+}
+
 enum PlotSpectrum {
     Real(dsp::Spectrum),
     Complex(dsp::ComplexSpectrum),
+}
+
+struct FftPlot {
+    mode: SpectrumMode,
+    data: Option<FftPlotData>,
 }
 
 struct FftPlotData {
@@ -83,6 +97,7 @@ impl SnarlViewer<Node> for GraphViewer {
             Node::Repeat { .. } => "Repeat".into(),
             Node::Sum => "Sum".into(),
             Node::Gain(_) => "Gain".into(),
+            Node::LowPassFilter(_) => "Low Pass Filter".into(),
             Node::FileSink { .. } => "File Sink".into(),
             Node::NullSink => "Null Sink".into(),
             Node::AudioSink => "Audio Sink".into(),
@@ -100,6 +115,7 @@ impl SnarlViewer<Node> for GraphViewer {
             | Node::Keep1InN { .. }
             | Node::Repeat { .. }
             | Node::Gain(_)
+            | Node::LowPassFilter(_)
             | Node::FileSink { .. }
             | Node::NullSink
             | Node::AudioSink
@@ -111,8 +127,14 @@ impl SnarlViewer<Node> for GraphViewer {
 
     fn outputs(&mut self, node: &Node) -> usize {
         match node {
-            Node::Generator { .. } | Node::FileSource { .. } | Node::Gain(_) => 1,
-            Node::RealToComplex | Node::Keep1InN { .. } | Node::Repeat { .. } | Node::Sum => 1,
+            Node::Generator { .. }
+            | Node::RealToComplex
+            | Node::Keep1InN { .. }
+            | Node::Repeat { .. }
+            | Node::Sum
+            | Node::Gain(_)
+            | Node::LowPassFilter(_)
+            | Node::FileSource { .. } => 1,
             Node::ComplexToReal => 2,
             Node::FileSink { .. }
             | Node::NullSink
@@ -188,6 +210,27 @@ impl SnarlViewer<Node> for GraphViewer {
                 loop_enabled,
             } => {
                 ui.vertical(|ui| {
+                    let mut waveform = params.waveform();
+
+                    ui.add_enabled_ui(self.analytical || !self.running, |ui| {
+                        ComboBox::from_id_salt(("waveform", node))
+                            .selected_text(match waveform {
+                                Waveform::Sine => "Sine",
+                                Waveform::Impulse => "Impulse",
+                                Waveform::Step => "Step",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut waveform, Waveform::Sine, "Sine");
+                                ui.selectable_value(&mut waveform, Waveform::Impulse, "Impulse");
+                                ui.selectable_value(&mut waveform, Waveform::Step, "Step");
+                            });
+                    });
+
+                    if waveform != params.waveform() {
+                        params.set_waveform(waveform);
+                        self.params_changed = true;
+                    }
+
                     ui.add_enabled_ui(!self.running, |ui| {
                         ComboBox::from_id_salt(("signal_type", node))
                             .selected_text(match signal_type {
@@ -224,30 +267,32 @@ impl SnarlViewer<Node> for GraphViewer {
                         self.params_changed = true;
                     }
 
-                    if ui
-                        .add(
-                            DragValue::new(&mut frequency)
-                                .speed(1.0)
-                                .prefix("Frequency: ")
-                                .suffix(" Hz"),
-                        )
-                        .changed()
-                    {
-                        params.set_frequency(frequency);
-                        self.params_changed = true;
-                    }
+                    if waveform == Waveform::Sine {
+                        if ui
+                            .add(
+                                DragValue::new(&mut frequency)
+                                    .speed(1.0)
+                                    .prefix("Frequency: ")
+                                    .suffix(" Hz"),
+                            )
+                            .changed()
+                        {
+                            params.set_frequency(frequency);
+                            self.params_changed = true;
+                        }
 
-                    if ui
-                        .add(
-                            DragValue::new(&mut phase)
-                                .speed(0.01)
-                                .prefix("Phase: ")
-                                .suffix(" rad"),
-                        )
-                        .changed()
-                    {
-                        params.set_phase(phase);
-                        self.params_changed = true;
+                        if ui
+                            .add(
+                                DragValue::new(&mut phase)
+                                    .speed(0.01)
+                                    .prefix("Phase: ")
+                                    .suffix(" rad"),
+                            )
+                            .changed()
+                        {
+                            params.set_phase(phase);
+                            self.params_changed = true;
+                        }
                     }
 
                     if !self.analytical {
@@ -309,6 +354,22 @@ impl SnarlViewer<Node> for GraphViewer {
                     .changed()
                 {
                     dsp.set_gain(value);
+                    self.params_changed = true;
+                }
+            }
+            Node::LowPassFilter(params) => {
+                let mut cutoff = params.cutoff_frequency();
+
+                if ui
+                    .add(
+                        DragValue::new(&mut cutoff)
+                            .speed(1.0)
+                            .prefix("Cutoff: ")
+                            .suffix(" Hz"),
+                    )
+                    .changed()
+                {
+                    params.set_cutoff_frequency(cutoff);
                     self.params_changed = true;
                 }
             }
@@ -380,7 +441,26 @@ impl SnarlViewer<Node> for GraphViewer {
                     }
                 });
             }
-            Node::FftPlot(data) => {
+            Node::FftPlot(plot) => {
+                ComboBox::from_id_salt(("spectrum_mode", node))
+                    .selected_text(match plot.mode {
+                        SpectrumMode::Amplitude => "Amplitude",
+                        SpectrumMode::Magnitude => "Magnitude",
+                        SpectrumMode::MagnitudeDb => "Magnitude (dB)",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut plot.mode, SpectrumMode::Amplitude, "Amplitude");
+                        ui.selectable_value(&mut plot.mode, SpectrumMode::Magnitude, "Magnitude");
+                        ui.selectable_value(
+                            &mut plot.mode,
+                            SpectrumMode::MagnitudeDb,
+                            "Magnitude (dB)",
+                        );
+                    });
+
+                let mode = plot.mode;
+                let data = &mut plot.data;
+
                 let sample_rate = data
                     .as_ref()
                     .map_or(48000.0, |data| data.plot.sample_rate.as_f64());
@@ -398,18 +478,30 @@ impl SnarlViewer<Node> for GraphViewer {
 
                         let samples = data.plot.reader.read();
 
-                        let point = |(i, amplitude)| {
-                            [
-                                min_frequency + i as f64 * frequency_step,
-                                f64::from(amplitude),
-                            ]
+                        let point = |(i, value): (usize, f32)| {
+                            let value = match mode {
+                                SpectrumMode::MagnitudeDb => 20.0 * value.max(1e-6).log10(),
+                                _ => value,
+                            };
+
+                            [min_frequency + i as f64 * frequency_step, f64::from(value)]
                         };
 
-                        match &mut data.spectrum {
-                            PlotSpectrum::Real(spectrum) => {
+                        match (&mut data.spectrum, mode) {
+                            (PlotSpectrum::Real(spectrum), SpectrumMode::Amplitude) => spectrum
+                                .process_normalized(samples)
+                                .enumerate()
+                                .map(point)
+                                .collect(),
+                            (PlotSpectrum::Complex(spectrum), SpectrumMode::Amplitude) => spectrum
+                                .process_normalized(samples)
+                                .enumerate()
+                                .map(point)
+                                .collect(),
+                            (PlotSpectrum::Real(spectrum), _) => {
                                 spectrum.process(samples).enumerate().map(point).collect()
                             }
-                            PlotSpectrum::Complex(spectrum) => {
+                            (PlotSpectrum::Complex(spectrum), _) => {
                                 spectrum.process(samples).enumerate().map(point).collect()
                             }
                         }
@@ -417,15 +509,31 @@ impl SnarlViewer<Node> for GraphViewer {
                     None => PlotPoints::default(),
                 };
 
-                Plot::new(("fft_plot", node))
+                let plot = Plot::new(("fft_plot", node, mode))
                     .width(300.0)
                     .height(150.0)
-                    .x_axis_label("Frequency [Hz]")
-                    .show(ui, |plot_ui| {
-                        plot_ui.set_plot_bounds_x(min_frequency..=sample_rate / 2.0);
+                    .x_axis_label("Frequency [Hz]");
+
+                let plot = match mode {
+                    SpectrumMode::Amplitude => plot.y_axis_label("Amplitude"),
+                    SpectrumMode::Magnitude => {
+                        plot.y_axis_label("Magnitude").include_y(0.0).include_y(1.0)
+                    }
+                    SpectrumMode::MagnitudeDb => plot
+                        .y_axis_label("Magnitude [dB]")
+                        .include_y(-120.0)
+                        .include_y(0.0),
+                };
+
+                plot.show(ui, |plot_ui| {
+                    plot_ui.set_plot_bounds_x(min_frequency..=sample_rate / 2.0);
+
+                    if mode == SpectrumMode::Amplitude {
                         plot_ui.set_plot_bounds_y(0.0..=1.0);
-                        plot_ui.line(Line::new("Spectrum", points));
-                    });
+                    }
+
+                    plot_ui.line(Line::new("Spectrum", points));
+                });
             }
             Node::IqPlot(data) => {
                 let points = match data {
@@ -516,6 +624,14 @@ impl SnarlViewer<Node> for GraphViewer {
             ui.close();
         }
 
+        if ui.button("Low Pass Filter").clicked() {
+            snarl.insert_node(
+                pos,
+                Node::LowPassFilter(Arc::new(LowPassFilterParams::new(1000.0))),
+            );
+            ui.close();
+        }
+
         if ui.button("File Sink").clicked() {
             snarl.insert_node(
                 pos,
@@ -542,7 +658,13 @@ impl SnarlViewer<Node> for GraphViewer {
         }
 
         if ui.button("FFT Plot").clicked() {
-            snarl.insert_node(pos, Node::FftPlot(None));
+            snarl.insert_node(
+                pos,
+                Node::FftPlot(FftPlot {
+                    mode: SpectrumMode::Amplitude,
+                    data: None,
+                }),
+            );
             ui.close();
         }
 
@@ -600,7 +722,7 @@ impl GhostAnalyzer {
                 Node::TimePlot(plot_data) | Node::IqPlot(plot_data) => {
                     *plot_data = Some(data);
                 }
-                Node::FftPlot(plot_data) => {
+                Node::FftPlot(plot) => {
                     let spectrum = match data.signal_type {
                         SignalType::Real => PlotSpectrum::Real(dsp::Spectrum::new(PLOT_SAMPLES)),
                         SignalType::Complex => {
@@ -608,7 +730,7 @@ impl GhostAnalyzer {
                         }
                     };
 
-                    *plot_data = Some(FftPlotData {
+                    plot.data = Some(FftPlotData {
                         plot: data,
                         spectrum,
                     });
@@ -665,7 +787,7 @@ impl GhostAnalyzer {
         for node in self.graph.nodes_mut() {
             match node {
                 Node::TimePlot(data) | Node::IqPlot(data) => *data = None,
-                Node::FftPlot(data) => *data = None,
+                Node::FftPlot(plot) => plot.data = None,
                 _ => {}
             }
         }
@@ -721,7 +843,9 @@ impl App for GhostAnalyzer {
                                     Node::TimePlot(Some(data)) | Node::IqPlot(Some(data)) => {
                                         Some(data.sample_rate)
                                     }
-                                    Node::FftPlot(Some(data)) => Some(data.plot.sample_rate),
+                                    Node::FftPlot(plot) => {
+                                        plot.data.as_ref().map(|data| data.plot.sample_rate)
+                                    }
                                     _ => None,
                                 });
 

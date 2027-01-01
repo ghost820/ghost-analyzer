@@ -78,7 +78,14 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
     let mut input_to_buffer = Vec::new();
 
     for node in order {
-        let operation = compile_node(graph, node, &indices, &mut input_to_buffer, channels);
+        let operation = compile_node(
+            graph,
+            node,
+            &indices,
+            &mut input_to_buffer,
+            &buffer_formats,
+            channels,
+        );
 
         let input_format = |input: usize| buffer_formats[input_to_buffer[input]];
 
@@ -111,7 +118,8 @@ pub fn compile(graph: &Snarl<Node>) -> CompiledGraph {
                     ..format
                 }
             }
-            RuntimeOperation::Gain { input, .. } => input_format(*input),
+            RuntimeOperation::Gain { input, .. }
+            | RuntimeOperation::LowPassFilter { input, .. } => input_format(*input),
             RuntimeOperation::Sum { a, .. } => input_format(*a),
         };
 
@@ -177,6 +185,7 @@ fn compile_node(
     node: NodeId,
     indices: &HashMap<OutPinId, usize>,
     input_to_buffer: &mut Vec<usize>,
+    buffer_formats: &[SignalFormat],
     channels: u16,
 ) -> RuntimeOperation {
     let mut input = |port| {
@@ -236,6 +245,15 @@ fn compile_node(
             input: input(0),
             gain: dsp.clone(),
         },
+        Node::LowPassFilter(params) => {
+            let index = input(0);
+            let format = buffer_formats[input_to_buffer[index]];
+
+            RuntimeOperation::LowPassFilter {
+                input: index,
+                filter: dsp::LowPassFilter::new(format, params.clone()),
+            }
+        }
         Node::FileSink { .. }
         | Node::NullSink
         | Node::AudioSink

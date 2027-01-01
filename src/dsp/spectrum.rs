@@ -31,14 +31,18 @@ impl Spectrum {
             .process_with_scratch(&mut self.input, &mut self.output, &mut self.scratch)
             .unwrap();
 
+        self.output.iter().map(|bin| bin.norm())
+    }
+
+    pub fn process_normalized(&mut self, samples: &[f32]) -> impl Iterator<Item = f32> + '_ {
         let size = self.input.len();
         let scale = 1.0 / size as f32;
 
-        self.output.iter().enumerate().map(move |(i, bin)| {
+        self.process(samples).enumerate().map(move |(i, bin)| {
             if i == 0 || (size.is_multiple_of(2) && i == size / 2) {
-                bin.norm() * scale
+                bin * scale
             } else {
-                bin.norm() * scale * 2.0
+                bin * scale * 2.0
             }
         })
     }
@@ -70,12 +74,14 @@ impl ComplexSpectrum {
         self.fft
             .process_with_scratch(&mut self.buffer, &mut self.scratch);
 
-        let scale = 1.0 / self.buffer.len() as f32;
         let (positive, negative) = self.buffer.split_at(self.buffer.len().div_ceil(2));
 
-        negative
-            .iter()
-            .chain(positive)
-            .map(move |bin| bin.norm() * scale)
+        negative.iter().chain(positive).map(|bin| bin.norm())
+    }
+
+    pub fn process_normalized(&mut self, samples: &[f32]) -> impl Iterator<Item = f32> + '_ {
+        let scale = 1.0 / self.buffer.len() as f32;
+
+        self.process(samples).map(move |bin| bin * scale)
     }
 }

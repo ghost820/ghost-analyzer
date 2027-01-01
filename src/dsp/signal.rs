@@ -15,6 +15,10 @@ impl SampleRate {
         Self(Ratio::from_integer(hz))
     }
 
+    pub fn as_ratio(self) -> Ratio<u64> {
+        self.0
+    }
+
     pub fn as_u32(self) -> u32 {
         assert!(self.0.is_integer());
         u32::try_from(*self.0.numer()).unwrap()
